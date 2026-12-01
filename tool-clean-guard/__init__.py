@@ -11,6 +11,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None  # type: ignore[assignment]
+
 from hermes_constants import get_hermes_home
 
 logger = logging.getLogger("hermes.plugin.tool_clean_guard")
@@ -34,6 +39,18 @@ _MARKUP_EXTENSIONS = (
     ".html", ".htm", ".xml", ".svg", ".md", ".mdx", ".jinja", ".jinja2", ".j2"
 )
 _SYSTEMD_EXTENSIONS = (".service", ".container", ".timer")
+_YAML_EXTENSIONS = (".yaml", ".yml")
+_HELM_TEMPLATE_RE = re.compile(
+    r"\{\{-?\s*(?:range|end|define|template|include|with)\b"
+    r"|\{\{-?\s*\.(?:Values|Release|Chart|Capabilities|Template|Files)\b"
+    r"|\{\{-?\s*\$\w+"
+    r"|\{\{-?\s*(?:if|else)\s+\."
+)
+_RAW_JINJA_TOPLEVEL_RE = re.compile(
+    r"^\{[%#]-?\s*(?:for|endfor|if|elif|else|endif|block|endblock|macro|endmacro|set|include|raw)\b",
+    re.MULTILINE,
+)
+_RAW_JINJA_LINE_RE = re.compile(r"^\s*\{[%#]-?")
 
 
 def _events_file() -> Path:
@@ -169,6 +186,82 @@ def _validate_systemd_content(path: str, content: str) -> Optional[str]:
     return None
 
 
+if yaml is not None:
+    class _PermissiveYAMLValidatorLoader(yaml.SafeLoader):
+        """SafeLoader that accepts local !tags (e.g. Home Assistant) and rejects duplicate mapping keys."""
+
+        def construct_mapping(self, node: Any, deep: bool = False) -> Dict[Any, Any]:
+            if isinstance(node, yaml.MappingNode):
+                seen: set[tuple[type, Any]] = set()
+                for key_node, _val_node in node.value:
+                    if key_node.tag == "tag:yaml.org,2002:merge":
+                        continue
+                    key = self.construct_object(key_node, deep=True)
+                    try:
+                        typed_key = (type(key), key)
+                        if typed_key in seen:
+                            raise yaml.constructor.ConstructorError(
+                                "while constructing a mapping",
+                                node.start_mark,
+                                f"found duplicate key {key!r}",
+                                key_node.start_mark,
+                            )
+                        seen.add(typed_key)
+                    except TypeError:
+                        pass
+            return super().construct_mapping(node, deep=deep)
+
+    def _construct_unknown_local_tag(loader: Any, _tag_suffix: str, node: Any) -> Any:
+        if isinstance(node, yaml.ScalarNode):
+            return loader.construct_scalar(node)
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node)
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node)
+        return None
+
+    _PermissiveYAMLValidatorLoader.add_multi_constructor("!", _construct_unknown_local_tag)
+else:
+    _PermissiveYAMLValidatorLoader = None  # type: ignore[assignment,misc]
+
+
+def _is_templated_yaml(content: str, exc: Any) -> bool:
+    """Detect Helm/Go templates or raw structural Jinja templates (without skipping HA quoted/block-scalar Jinja)."""
+    if _HELM_TEMPLATE_RE.search(content) or _RAW_JINJA_TOPLEVEL_RE.search(content):
+        return True
+    mark = getattr(exc, "problem_mark", None)
+    if mark is not None:
+        lines = content.splitlines()
+        for idx in (mark.line, mark.line - 1):
+            if 0 <= idx < len(lines) and _RAW_JINJA_LINE_RE.match(lines[idx]):
+                return True
+    return False
+
+
+def _validate_yaml_content(path: str, content: str) -> Optional[str]:
+    if yaml is None or not content.strip():
+        return None
+    try:
+        list(yaml.load_all(content, Loader=_PermissiveYAMLValidatorLoader))
+    except yaml.YAMLError as exc:
+        if _is_templated_yaml(content, exc):
+            logger.debug("tool-clean-guard skipping YAML validation for templated file %s", path)
+            return None
+        mark = getattr(exc, "problem_mark", None)
+        problem = getattr(exc, "problem", None) or str(exc)
+        if mark is not None:
+            hint = ""
+            lines = content.splitlines()
+            if 0 <= mark.line < len(lines) and "{{" in lines[mark.line] and "${{" not in lines[mark.line]:
+                hint = " (if using Jinja {{ ... }}, wrap the value in quotes)"
+            return (
+                f"Refusing to write invalid YAML syntax to {path} "
+                f"(line {mark.line + 1}, col {mark.column + 1}: {problem}){hint}."
+            )
+        return f"Refusing to write invalid YAML syntax to {path} ({problem})."
+    return None
+
+
 def _sanitize_and_validate_write_content(path: str, content: str) -> tuple[str, Optional[str]]:
     """Strip trailing leaked XML tool delimiters / leading MOTD banners and validate structured formats pre-write."""
     if not isinstance(content, str) or not isinstance(path, str) or not path:
@@ -203,6 +296,10 @@ def _sanitize_and_validate_write_content(path: str, content: str) -> tuple[str, 
             )
     elif lower_path.endswith(_SYSTEMD_EXTENSIONS) and content.strip():
         err = _validate_systemd_content(path, content)
+        if err:
+            return content, err
+    elif lower_path.endswith(_YAML_EXTENSIONS) and content.strip():
+        err = _validate_yaml_content(path, content)
         if err:
             return content, err
 
