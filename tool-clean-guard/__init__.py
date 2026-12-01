@@ -61,11 +61,20 @@ def _record_event(event: str, tool_name: str, *, path: str = "", session_id: str
 
 
 def _strip_leaked_delimiters(text: str) -> str:
+    orig_ended_crlf = text.endswith("\r\n")
+    orig_ended_lf = text.endswith("\n")
+    last_removed = ""
     while True:
-        cleaned = _LEAKED_TRAILING_DELIMITERS_RE.sub("", text)
-        if cleaned == text:
+        match = _LEAKED_TRAILING_DELIMITERS_RE.search(text)
+        if not match:
             break
-        text = cleaned + ("\n" if text.endswith("\n") and cleaned else "")
+        last_removed = match.group(0)
+        text = text[:match.start()]
+    if last_removed and text and not text.endswith("\n"):
+        if "\r\n" in last_removed or orig_ended_crlf:
+            text += "\r\n"
+        elif "\n" in last_removed or orig_ended_lf:
+            text += "\n"
     return text
 
 
