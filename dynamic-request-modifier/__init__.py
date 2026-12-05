@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import logging
 import os
 import re
+import threading
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -19,12 +21,40 @@ logger = logging.getLogger("hermes.plugin.dynamic_request_modifier")
 MODIFIER_ENDPOINT = os.environ.get("DYNAMIC_REQUEST_MODIFIER_ENDPOINT", "").strip()
 MODIFIER_MODEL = os.environ.get("DYNAMIC_REQUEST_MODIFIER_MODEL", "").strip()
 CLEAN_FOLLOWUP_MODE = os.environ.get("DYNAMIC_REQUEST_MODIFIER_CLEAN_FOLLOWUP", "step_down").strip().lower()
+THINKING_WITH_TOOLS = os.environ.get("DYNAMIC_REQUEST_MODIFIER_THINKING_WITH_TOOLS", "auto").strip().lower()
+DEFAULT_SKIP_MODELS = "hermes-routing,hermes-fast,hermes-ops,hermes-compact,hermes-vision-low"
+SKIP_MODELS: set[str] = {
+    m.strip().lower()
+    for m in os.environ.get("DYNAMIC_REQUEST_MODIFIER_SKIP_MODELS", DEFAULT_SKIP_MODELS).split(",")
+    if m.strip()
+}
+# Model-specific effort remapping: pattern:from_level=to_level (comma-separated)
+# Example: "qwen4:medium=low,hermes-vision:medium=low"
+EFFORT_REMAP_RAW = os.environ.get("DYNAMIC_REQUEST_MODIFIER_EFFORT_REMAP", "").strip()
+EFFORT_REMAP: list[tuple[str, str, str]] = []
+for _entry in EFFORT_REMAP_RAW.split(","):
+    _entry = _entry.strip()
+    if not _entry or ":" not in _entry or "=" not in _entry:
+        continue
+    _pattern, _levels = _entry.split(":", 1)
+    _from, _to = _levels.split("=", 1)
+    _pattern = _pattern.strip().lower()
+    _from = _from.strip().lower()
+    _to = _to.strip().lower()
+    if _pattern and _from and _to:
+        EFFORT_REMAP.append((_pattern, _from, _to))
+
 AUX_TASK = "dynamic_request_modifier"
 PLUGIN_DIR = Path(__file__).parent
 FEW_SHOT_FILE = PLUGIN_DIR / "triage_few_shot.json"
 
+MAX_CLASSIFIER_PROMPT_CHARS = 800
+_CLASSIFIER_HEAD_CHARS = 600
+_CLASSIFIER_TAIL_CHARS = 200
+
 _PLUGIN_CTX: Any = None
-_TURN_EFFORT_CACHE: Dict[tuple[str, str], str] = {}
+_STATE_LOCK = threading.Lock()
+_TURN_EFFORT_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
 _MAX_TURN_CACHE = 256
 _PROFILE_CONFIG_CACHE: Dict[str, tuple[int, str]] = {}
 
@@ -41,9 +71,10 @@ def _profile_pinned_reasoning_effort() -> str:
     except OSError:
         return ""
     key = str(cfg_path)
-    cached = _PROFILE_CONFIG_CACHE.get(key)
-    if cached is not None and cached[0] == mtime_ns:
-        return cached[1]
+    with _STATE_LOCK:
+        cached = _PROFILE_CONFIG_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1]
 
     pinned = ""
     try:
@@ -75,7 +106,8 @@ def _profile_pinned_reasoning_effort() -> str:
     except Exception as exc:
         logger.debug("Failed to read profile config %s: %s", cfg_path, exc)
 
-    _PROFILE_CONFIG_CACHE[key] = (mtime_ns, pinned)
+    with _STATE_LOCK:
+        _PROFILE_CONFIG_CACHE[key] = (mtime_ns, pinned)
     return pinned
 
 FAST_NONE_PROMPTS = {
@@ -95,6 +127,86 @@ _TOOL_ERROR_RE = re.compile(
     r"(?:traceback \(most recent call last\)|syntaxerror:|\"success\"\s*:\s*false|\"error\"\s*:(?!\s*(?:null\b|false\b|\"\"\s*[,}]))|\"exit_code\"\s*:\s*-?[1-9]\d*|command exited with code -?[1-9]|returned non-zero exit status)",
     re.IGNORECASE,
 )
+_MEMORY_CONTEXT_RE = re.compile(r"<\s*memory-context\s*>[\s\S]*?</\s*memory-context\s*>", re.IGNORECASE)
+_MEMORY_FENCE_TAG_RE = re.compile(r"</?\s*memory-context\s*>", re.IGNORECASE)
+_SYSTEM_REMINDER_RE = re.compile(r"<\s*system-reminder\s*>[\s\S]*?</\s*system-reminder\s*>", re.IGNORECASE)
+_RECALL_SYSTEM_NOTE_RE = re.compile(
+    r"\[System note:\s*The following is recalled memory context,[^\]]*\]\s*",
+    re.IGNORECASE,
+)
+_LEADING_TIMESTAMP_RE = re.compile(
+    r"^\[(?:[A-Z][a-z]{2}\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\s+[A-Za-z0-9_+\-/:]+)?|\d{4}-\d{2}-\d{2}T[^\]]+)\]\s*"
+)
+_BG_REVIEW_PROMPT_PREFIX = "Review the conversation above and "
+_EFFORT_WORD_RE = re.compile(r"\b(NONE|LOW|MEDIUM|HIGH)\b")
+
+
+def _strip_injected_prompt_wrappers(text: str) -> str:
+    """Strip Hermes memory/system wrappers and leading gateway timestamps from user text."""
+    cleaned = _MEMORY_CONTEXT_RE.sub("", text or "")
+    cleaned = _SYSTEM_REMINDER_RE.sub("", cleaned)
+    cleaned = _RECALL_SYSTEM_NOTE_RE.sub("", cleaned)
+    cleaned = _MEMORY_FENCE_TAG_RE.sub("", cleaned).lstrip()
+    while cleaned:
+        stripped = _LEADING_TIMESTAMP_RE.sub("", cleaned, count=1)
+        if stripped == cleaned:
+            break
+        cleaned = stripped.lstrip()
+    return cleaned.strip()
+
+
+def _truncate_for_classifier(prompt: str, max_chars: int = MAX_CLASSIFIER_PROMPT_CHARS) -> str:
+    """Bound prompt length sent to the classifier while keeping head intent and trailing ask."""
+    if len(prompt) <= max_chars:
+        return prompt
+    head_chars = _CLASSIFIER_HEAD_CHARS if max_chars == MAX_CLASSIFIER_PROMPT_CHARS else max(1, (max_chars * 3) // 4)
+    tail_chars = _CLASSIFIER_TAIL_CHARS if max_chars == MAX_CLASSIFIER_PROMPT_CHARS else max(1, max_chars - head_chars)
+    return f"{prompt[:head_chars].rstrip()}\n...\n{prompt[-tail_chars:].lstrip()}"
+
+
+def _normalize_model_name(model: str) -> str:
+    m = (model or "").strip().lower()
+    return m.rsplit("/", 1)[-1] if "/" in m else m
+
+
+def _should_skip_model(target_model: str) -> bool:
+    """Return True when target_model is a non-reasoning model or matches MODIFIER_MODEL."""
+    raw = (target_model or "").strip().lower()
+    if not raw:
+        return False
+    norm = _normalize_model_name(raw)
+    if raw in SKIP_MODELS or norm in SKIP_MODELS:
+        return True
+    mod_raw = MODIFIER_MODEL.strip().lower()
+    if mod_raw and (raw == mod_raw or norm == _normalize_model_name(mod_raw)):
+        return True
+    return False
+
+
+def _remap_effort_for_model(model: str, effort: str) -> str:
+    """Apply model-specific effort remapping if configured (e.g., qwen4:medium=low)."""
+    if not model or not EFFORT_REMAP:
+        return effort
+    raw = model.strip().lower()
+    norm = _normalize_model_name(raw)
+    for pattern, from_level, to_level in EFFORT_REMAP:
+        if effort == from_level and (pattern in raw or pattern in norm):
+            return to_level
+    return effort
+
+
+def _is_background_review(clean_prompt: str) -> bool:
+    return threading.current_thread().name.startswith("bg-review") or clean_prompt.startswith(_BG_REVIEW_PROMPT_PREFIX)
+
+
+def _thinking_with_tools_flag() -> Optional[bool]:
+    """Map THINKING_WITH_TOOLS to chat_template_kwargs.auto_disable_thinking_with_tools, or None to omit."""
+    val = THINKING_WITH_TOOLS.strip().lower()
+    if val in ("true", "1", "yes"):
+        return False
+    if val in ("false", "0", "no"):
+        return True
+    return None
 
 
 def _load_few_shot_examples() -> str:
@@ -111,24 +223,27 @@ def _load_few_shot_examples() -> str:
 
 
 def _parse_effort(raw_text: str) -> str:
-    word = (raw_text or "").strip().upper()
-    for candidate in ("NONE", "LOW", "MEDIUM", "HIGH"):
-        if candidate in word:
-            return candidate.lower()
-    return "medium"
+    match = _EFFORT_WORD_RE.search((raw_text or "").strip().upper())
+    return match.group(1).lower() if match else "medium"
 
 
 def _classify_effort(prompt: str) -> tuple[str, float]:
     few_shot = _load_few_shot_examples()
+    bounded_prompt = _truncate_for_classifier(prompt)
     system_msg = (
-        "You are a strict, ultra-fast intent classifier. Classify the user prompt's required reasoning effort into exactly ONE word: "
-        "NONE (greetings, simple yes/no, trivial facts), "
-        "LOW (quick commands, git status, file cat, single tool check), "
-        "MEDIUM (standard coding, writing functions, general tasks), or "
+        "You are a strict, ultra-fast intent classifier. Do NOT answer the user's input. "
+        "Classify the user prompt's required reasoning effort into exactly ONE uppercase word: "
+        "NONE (greetings, acknowledgments, simple yes/no, trivial facts), "
+        "LOW (quick commands, git status, file cat, single status/sensor/tool check), "
+        "MEDIUM (standard coding, single-file edits, writing functions, explanations, general tasks), or "
         "HIGH (multi-step planning, systems architecture, debugging traces, deep research). "
-        "Reply with ONLY that single uppercase word."
+        "Reply with ONLY one word: NONE, LOW, MEDIUM, or HIGH."
     )
-    user_content = f"{few_shot}\n\nInput: {prompt}\nClassification:" if few_shot else f"Input: {prompt}\nClassification:"
+    user_content = (
+        f"{few_shot}\n\nInput: {bounded_prompt}\nClassification:"
+        if few_shot
+        else f"Input: {bounded_prompt}\nClassification:"
+    )
     messages = [
         {"role": "system", "content": system_msg},
         {"role": "user", "content": user_content},
@@ -202,33 +317,53 @@ def _last_tool_had_error(messages: List[Dict[str, Any]]) -> bool:
     return False
 
 
-def _apply_effort(request: Dict[str, Any], effort: str, provider: str = "") -> Dict[str, Any]:
-    """Set reasoning_effort and (for local/llama-server providers) per-request budget + enable_thinking."""
-    request["reasoning_effort"] = effort
+def _apply_effort(request: Dict[str, Any], effort: str, provider: str = "", model: str = "") -> Dict[str, Any]:
+    """Set reasoning controls: preserve KV prefix on local/llama-server via thinking_budget_tokens only."""
+    # Apply model-specific effort remapping (e.g., qwen4:medium=low)
+    effort = _remap_effort_for_model(model, effort)
     if (provider or "").lower() in _LOCAL_EXTRA_BODY_PROVIDERS:
+        # Keep system-prompt template tokens invariant across Turn 1 and follow-ups so KV prefix reuse stays ~99%.
+        if str(request.get("reasoning_effort") or "").strip().lower() == "auto":
+            request["reasoning_effort"] = "medium"
         extra_body = dict(request.get("extra_body") or {})
         extra_body["thinking_budget_tokens"] = EFFORT_BUDGETS.get(effort, 1024)
         ctk = dict(extra_body.get("chat_template_kwargs") or {})
-        ctk["enable_thinking"] = effort != "none"
+        ctk["enable_thinking"] = True
+        auto_disable = _thinking_with_tools_flag()
+        if auto_disable is not None:
+            ctk["auto_disable_thinking_with_tools"] = auto_disable
         extra_body["chat_template_kwargs"] = ctk
         request["extra_body"] = extra_body
+        return {"request": request}
+
+    request["reasoning_effort"] = effort
     return {"request": request}
 
 
 def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[str, Any]]:
     provider = str(context.get("provider") or "").strip().lower()
 
-    # 1. Honor explicit reasoning if pinned in profile config or overridden on the wire.
+    # 1. Honor explicit reasoning if pinned in profile config, targeting a skipped model,
+    #    overridden on the wire, or explicitly disabled via enable_thinking=False.
     #    On local/custom providers, Hermes's CustomProfile fills reasoning_effort="medium" when unset.
     if _profile_pinned_reasoning_effort():
+        return None
+    target_model = str(context.get("model") or request.get("model") or "").strip()
+    if target_model and _should_skip_model(target_model):
         return None
     allowed_defaults = ("", "auto", "medium") if provider in _LOCAL_EXTRA_BODY_PROVIDERS else ("", "auto")
     wire_effort = str(request.get("reasoning_effort") or "").strip().lower()
     if wire_effort not in allowed_defaults:
         return None
-    eb_effort = str((request.get("extra_body") or {}).get("reasoning_effort") or "").strip().lower()
+    extra_body = request.get("extra_body") or {}
+    raw_eb_effort = extra_body.get("reasoning_effort") if isinstance(extra_body, dict) else ""
+    eb_effort = str(raw_eb_effort or "").strip().lower()
     if eb_effort not in allowed_defaults:
         return None
+    if isinstance(extra_body, dict):
+        ctk = extra_body.get("chat_template_kwargs") or {}
+        if isinstance(ctk, dict) and ctk.get("enable_thinking") is False:
+            return None
 
     session_id = str(context.get("session_id") or "")
     turn_id = str(context.get("turn_id") or "")
@@ -237,8 +372,14 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
 
     # 2. Tool-loop phase awareness: reuse Turn-1 classification without re-querying classifier.
     #    Keep/escalate effort after tool errors; step down cleanly based on CLEAN_FOLLOWUP_MODE.
-    if cache_key and cache_key in _TURN_EFFORT_CACHE:
-        base_effort = _TURN_EFFORT_CACHE[cache_key]
+    base_effort: Optional[str] = None
+    if cache_key:
+        with _STATE_LOCK:
+            if cache_key in _TURN_EFFORT_CACHE:
+                base_effort = _TURN_EFFORT_CACHE[cache_key]
+                _TURN_EFFORT_CACHE.move_to_end(cache_key)
+
+    if base_effort is not None:
         had_error = _last_tool_had_error(messages)
         if had_error:
             effort = "low" if base_effort == "none" else base_effort
@@ -252,71 +393,86 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
             else:
                 effort = "none"
         logger.info(
-            "dynamic_request_modifier: followup session=%s base=%s effort=%s budget=%s enable_thinking=%s had_error=%s mode=%s",
+            "dynamic_request_modifier: followup session=%s model=%s base=%s effort=%s budget=%s enable_thinking=%s thinking_with_tools=%s had_error=%s mode=%s",
             session_id,
+            target_model or "-",
             base_effort,
             effort,
             EFFORT_BUDGETS.get(effort, 1024),
-            effort != "none",
+            True if provider in _LOCAL_EXTRA_BODY_PROVIDERS else effort != "none",
+            THINKING_WITH_TOOLS.strip().lower(),
             had_error,
             CLEAN_FOLLOWUP_MODE,
         )
-        return _apply_effort(request, effort, provider)
+        return _apply_effort(request, effort, provider, target_model)
 
-    # 3. Extract the last user message
-    user_prompt = ""
+    # 3. Extract the last user message and strip Hermes-injected context/timestamp wrappers
+    raw_user_prompt = ""
     for msg in reversed(messages):
         if msg.get("role") == "user":
             content = msg.get("content")
             if isinstance(content, str):
-                user_prompt = content.strip()
+                raw_user_prompt = content.strip()
             elif isinstance(content, list):
                 parts = [
                     part.get("text", "").strip()
                     for part in content
                     if isinstance(part, dict) and part.get("type") == "text"
                 ]
-                user_prompt = " ".join(p for p in parts if p)
+                raw_user_prompt = " ".join(p for p in parts if p)
             break
 
+    user_prompt = _strip_injected_prompt_wrappers(raw_user_prompt)
     if not user_prompt:
         return None
 
-    clean_lower = user_prompt.lower()
     dt = 0.0
-    # 4. Fast path for trivial greetings and commands (0ms)
-    if clean_lower in FAST_NONE_PROMPTS or len(clean_lower) < 8:
-        effort = "none"
-        source = "fast_path"
-        _log_triage(user_prompt, effort, 0.0, source, session_id)
+    # 4. Bypass classifier and audit log for automated background memory/skill reviews
+    if _is_background_review(user_prompt):
+        if provider not in _LOCAL_EXTRA_BODY_PROVIDERS:
+            return None
+        effort = "low"
+        source = "bg_review"
     else:
-        # 5. Fast classification via configured auxiliary/classifier model
-        try:
-            effort, dt = _classify_effort(user_prompt)
-            source = "classifier_endpoint"
-            _log_triage(user_prompt, effort, dt, source, session_id)
-        except Exception as exc:
-            logger.warning("Dynamic request classification failed (%s), falling back to medium", exc)
-            effort = "medium"
-            source = "fallback"
+        clean_lower = user_prompt.lower()
+        clean_trimmed = clean_lower.rstrip("!.?,").strip()
+        # 5. Fast path for trivial greetings and commands (0ms)
+        if clean_lower in FAST_NONE_PROMPTS or clean_trimmed in FAST_NONE_PROMPTS or len(clean_lower) < 8:
+            effort = "none"
+            source = "fast_path"
+            _log_triage(user_prompt, effort, 0.0, source, session_id)
+        else:
+            # 6. Fast classification via configured auxiliary/classifier model
+            try:
+                effort, dt = _classify_effort(user_prompt)
+                source = "classifier_endpoint"
+                _log_triage(user_prompt, effort, dt, source, session_id)
+            except Exception as exc:
+                logger.warning("Dynamic request classification failed (%s), falling back to medium", exc)
+                effort = "medium"
+                source = "fallback"
 
     logger.info(
-        "dynamic_request_modifier: turn1 session=%s provider=%s effort=%s budget=%s enable_thinking=%s source=%s latency_ms=%.1f",
+        "dynamic_request_modifier: turn1 session=%s model=%s provider=%s effort=%s budget=%s enable_thinking=%s thinking_with_tools=%s source=%s latency_ms=%.1f",
         session_id,
+        target_model or "-",
         provider or "-",
         effort,
         EFFORT_BUDGETS.get(effort, 1024),
-        effort != "none",
+        True if provider in _LOCAL_EXTRA_BODY_PROVIDERS else effort != "none",
+        THINKING_WITH_TOOLS.strip().lower(),
         source,
         dt,
     )
 
     if cache_key:
-        if len(_TURN_EFFORT_CACHE) >= _MAX_TURN_CACHE:
-            _TURN_EFFORT_CACHE.clear()
-        _TURN_EFFORT_CACHE[cache_key] = effort
+        with _STATE_LOCK:
+            _TURN_EFFORT_CACHE[cache_key] = effort
+            _TURN_EFFORT_CACHE.move_to_end(cache_key)
+            while len(_TURN_EFFORT_CACHE) > _MAX_TURN_CACHE:
+                _TURN_EFFORT_CACHE.popitem(last=False)
 
-    return _apply_effort(request, effort, provider)
+    return _apply_effort(request, effort, provider, target_model)
 
 
 def _handle_triage_command(raw_args: str) -> str:
