@@ -7,6 +7,7 @@ entrypoints:
   hooks: []
   middleware:
     - llm_request
+    - llm_execution
   commands:
     - triage
   auxiliary_tasks:

@@ -530,7 +530,7 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
         self.assertIn(("lru", "t-new"), self.mod._TURN_EFFORT_CACHE)
         self.assertNotIn(("lru", "t-1"), self.mod._TURN_EFFORT_CACHE)
 
-    def test_drm_11_model_specific_effort_remap(self) -> None:
+    def test_effort_remap_model_specific(self) -> None:
         """Model-specific effort remapping (e.g., qwen4:medium=low) for models that reject certain levels."""
         # Test remapping function directly
         self.mod.EFFORT_REMAP = [("qwen4", "medium", "low")]
@@ -564,6 +564,63 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
 
         # Reset for other tests
         self.mod.EFFORT_REMAP = []
+
+    def test_drm_11_model_invalidation_on_identity_change(self) -> None:
+        """DRM-11: model identity change purges old-model cache entries and audits the switch."""
+        # Seed the turn cache with entries attributed to the old model via a real request cycle.
+        self.mod._classify_effort = lambda _p: ("high", 1.0)
+        self.mod._on_llm_request(
+            {"messages": [{"role": "user", "content": "plan the migration carefully"}]},
+            provider="local",
+            model="qwen4-35b",
+            session_id="s1",
+            turn_id="t-old",
+        )
+        self.assertIn(("s1", "t-old"), self.mod._TURN_EFFORT_CACHE)
+        self.assertEqual(self.mod._TURN_EFFORT_MODEL[("s1", "t-old")], "qwen4-35b")
+
+        # First response establishes the baseline model identity (no invalidation).
+        resp = self.mod._on_llm_response({}, lambda: {"model": "qwen4-35b", "choices": []})
+        self.assertEqual(resp["model"], "qwen4-35b")
+        self.assertIn(("s1", "t-old"), self.mod._TURN_EFFORT_CACHE)
+        self.assertEqual(self.mod._LAST_RESPONSE_MODEL, "qwen4-35b")
+
+        # Provider now serves from a different model: old-model entries must be purged.
+        resp = self.mod._on_llm_response({}, lambda: {"model": "swift-large", "choices": []})
+        self.assertEqual(resp["model"], "swift-large")  # response is never modified
+        self.assertNotIn(("s1", "t-old"), self.mod._TURN_EFFORT_CACHE)
+        self.assertNotIn(("s1", "t-old"), self.mod._TURN_EFFORT_MODEL)
+        self.assertEqual(self.mod._LAST_RESPONSE_MODEL, "swift-large")
+
+        # New model starts with a clean cache state.
+        self.assertFalse(
+            [k for k, m in self.mod._TURN_EFFORT_MODEL.items() if self.mod._normalize_model_name(m) == "swift-large"]
+        )
+
+        # Invalidation event is recorded in the audit log with the required message.
+        audit_file = self.mod._get_audit_log_file()
+        self.assertTrue(audit_file.exists())
+        events = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        invalidations = [e for e in events if e.get("event") == "model_identity_change"]
+        self.assertEqual(len(invalidations), 1)
+        self.assertEqual(invalidations[0]["old_model"], "qwen4-35b")
+        self.assertEqual(invalidations[0]["new_model"], "swift-large")
+        self.assertEqual(invalidations[0]["purged"], 1)
+        self.assertEqual(invalidations[0]["message"], "[DRM] Invalidation: qwen4-35b → swift-large")
+
+        # Same-model responses do not trigger further invalidations.
+        self.mod._on_llm_response({}, lambda: {"model": "swift-large", "choices": []})
+        events = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len([e for e in events if e.get("event") == "model_identity_change"]), 1)
+
+        # Direct purge helper: entries attributed to another model survive.
+        self.mod._TURN_EFFORT_CACHE[("s2", "t-x")] = "low"
+        self.mod._TURN_EFFORT_MODEL[("s2", "t-x")] = "qwen4-35b"
+        self.mod._TURN_EFFORT_CACHE[("s2", "t-y")] = "medium"
+        self.mod._TURN_EFFORT_MODEL[("s2", "t-y")] = "hermes-brain"
+        self.assertEqual(self.mod._invalidate_model_cache("qwen4-35b"), 1)
+        self.assertNotIn(("s2", "t-x"), self.mod._TURN_EFFORT_CACHE)
+        self.assertIn(("s2", "t-y"), self.mod._TURN_EFFORT_CACHE)
 
 
 class ToolCleanGuardSpecTests(unittest.TestCase):

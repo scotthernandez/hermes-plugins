@@ -55,6 +55,11 @@ _CLASSIFIER_TAIL_CHARS = 200
 _PLUGIN_CTX: Any = None
 _STATE_LOCK = threading.Lock()
 _TURN_EFFORT_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
+# DRM-11: model identity tracking. _TURN_EFFORT_MODEL records which model produced each
+# cached effort entry so entries can be purged when the provider switches models;
+# _LAST_RESPONSE_MODEL holds the model observed in the most recent LLM response.
+_TURN_EFFORT_MODEL: Dict[tuple[str, str], str] = {}
+_LAST_RESPONSE_MODEL: str = ""
 _MAX_TURN_CACHE = 256
 _PROFILE_CONFIG_CACHE: Dict[str, tuple[int, str]] = {}
 
@@ -195,6 +200,77 @@ def _remap_effort_for_model(model: str, effort: str) -> str:
     return effort
 
 
+def _invalidate_model_cache(old_model: str) -> int:
+    """Purge every turn-effort cache entry recorded under ``old_model`` (DRM-11).
+
+    Effort remapping is model-specific, so entries cached while ``old_model`` served
+    the request are stale once the provider switches models. Returns the number of
+    purged entries.
+    """
+    old_norm = _normalize_model_name(old_model)
+    if not old_norm:
+        return 0
+    purged_keys: List[tuple[str, str]] = []
+    with _STATE_LOCK:
+        for key, model in list(_TURN_EFFORT_MODEL.items()):
+            if _normalize_model_name(model) == old_norm:
+                purged_keys.append(key)
+        for key in purged_keys:
+            _TURN_EFFORT_CACHE.pop(key, None)
+            _TURN_EFFORT_MODEL.pop(key, None)
+    return len(purged_keys)
+
+
+def _check_model_identity_change(new_model: str) -> None:
+    """Compare the response model against the last observed one; invalidate on change (DRM-11)."""
+    global _LAST_RESPONSE_MODEL
+    new_model = (new_model or "").strip()
+    if not new_model:
+        return
+    with _STATE_LOCK:
+        old_model = _LAST_RESPONSE_MODEL
+    if old_model and _normalize_model_name(old_model) != _normalize_model_name(new_model):
+        purged = _invalidate_model_cache(old_model)
+        message = f"[DRM] Invalidation: {old_model} → {new_model}"
+        _log_audit_event(
+            "model_identity_change",
+            old_model=old_model,
+            new_model=new_model,
+            purged=purged,
+            message=message,
+        )
+        logger.info(
+            "dynamic_request_modifier: model identity change %s -> %s, purged %d cache entries",
+            old_model,
+            new_model,
+            purged,
+        )
+    with _STATE_LOCK:
+        _LAST_RESPONSE_MODEL = new_model
+
+
+def _on_llm_response(request: Dict[str, Any], next_call: Any, **context: Any) -> Any:
+    """llm_execution middleware: observe the provider response and detect model identity changes (DRM-11).
+
+    When the provider serves the request from a different model than the one that
+    produced the cached effort remapping (e.g. a fallback/redirect switch such as
+    Qwen4 -> Swift), the cached entries for the old model are stale and are purged.
+    The response itself is never modified.
+    """
+    response = next_call()
+    try:
+        new_model = ""
+        if isinstance(response, dict):
+            new_model = str(response.get("model") or "")
+        elif response is not None:
+            new_model = str(getattr(response, "model", "") or "")
+        if new_model:
+            _check_model_identity_change(new_model)
+    except Exception as exc:
+        logger.debug("dynamic_request_modifier: model identity check failed: %s", exc)
+    return response
+
+
 def _is_background_review(clean_prompt: str) -> bool:
     return threading.current_thread().name.startswith("bg-review") or clean_prompt.startswith(_BG_REVIEW_PROMPT_PREFIX)
 
@@ -302,6 +378,19 @@ def _log_triage(prompt: str, effort: str, dt_ms: float, source: str, session_id:
             f.write(json.dumps(entry) + "\n")
     except Exception as exc:
         logger.debug("Failed to write triage audit log: %s", exc)
+
+
+def _log_audit_event(event: str, **fields: Any) -> None:
+    """Append a non-triage event (e.g. DRM-11 model invalidation) to the audit JSONL."""
+    try:
+        audit_file = _get_audit_log_file()
+        audit_file.parent.mkdir(parents=True, exist_ok=True)
+        entry: Dict[str, Any] = {"timestamp": datetime.now(timezone.utc).isoformat(), "event": event}
+        entry.update(fields)
+        with open(audit_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except Exception as exc:
+        logger.debug("Failed to write audit event %s: %s", event, exc)
 
 
 def _last_tool_had_error(messages: List[Dict[str, Any]]) -> bool:
@@ -469,8 +558,10 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
         with _STATE_LOCK:
             _TURN_EFFORT_CACHE[cache_key] = effort
             _TURN_EFFORT_CACHE.move_to_end(cache_key)
+            _TURN_EFFORT_MODEL[cache_key] = target_model
             while len(_TURN_EFFORT_CACHE) > _MAX_TURN_CACHE:
-                _TURN_EFFORT_CACHE.popitem(last=False)
+                _evicted_key, _ = _TURN_EFFORT_CACHE.popitem(last=False)
+                _TURN_EFFORT_MODEL.pop(_evicted_key, None)
 
     return _apply_effort(request, effort, provider, target_model)
 
@@ -528,4 +619,5 @@ def register(ctx) -> None:
             defaults={"timeout": 2},
         )
     ctx.register_middleware("llm_request", _on_llm_request)
+    ctx.register_middleware("llm_execution", _on_llm_response)
     ctx.register_command("triage", handler=_handle_triage_command, description="Inspect dynamic request modifier statistics or test prompt classification.")
