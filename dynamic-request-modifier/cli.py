@@ -22,7 +22,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # The plugin package directory uses a hyphenated name (``dynamic-request-modifier``)
 # which is not a valid Python identifier, so load ``__init__.py`` by file path.
@@ -58,7 +58,7 @@ def _fmt_age(created_at: Any) -> str:
 
 def cmd_inspect(plugin, as_json: bool = False) -> int:
     """Print the effort remapping cache with full metadata. Returns a process exit code."""
-    cache: Dict[str, Any] = plugin._load_remap_cache()
+    cache: dict[str, Any] = plugin._load_remap_cache()
     if as_json:
         print(json.dumps(cache, indent=2, sort_keys=True))
         return 0
@@ -110,7 +110,7 @@ def cmd_add(plugin, model: str, from_level: str, to_level: str) -> int:
     from_norm = (from_level or "").strip().lower()
     to_norm = (to_level or "").strip().lower()
 
-    errors: List[str] = []
+    errors: list[str] = []
     if not (model or "").strip():
         errors.append("model must not be empty")
     if from_norm not in valid:
@@ -125,7 +125,7 @@ def cmd_add(plugin, model: str, from_level: str, to_level: str) -> int:
     entry = plugin._record_remap(model, from_norm, to_norm, reasoning_level=from_norm, manual=True)
     norm = plugin._normalize_model_name(model)
     print(f"Added manual override: {norm} {from_norm} -> {to_norm}")
-    print(f"  manual: True (TTL-exempt)")
+    print("  manual: True (TTL-exempt)")
     print(f"  reasoning_level: {entry.get('reasoning_level', from_norm)}")
     print(f"  created_at: {entry.get('created_at')}")
     return 0
@@ -151,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     plugin = _load_plugin()

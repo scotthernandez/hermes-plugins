@@ -21,6 +21,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 
@@ -29,7 +30,7 @@ def _load_plugin(home: Path, name: str = "drm_ttl_under_test"):
     spec = importlib.util.spec_from_file_location(name, plugin_dir / "__init__.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
-    sys.modules["hermes_constants"] = types.SimpleNamespace(get_hermes_home=lambda: str(home))
+    sys.modules["hermes_constants"] = cast(types.ModuleType, types.SimpleNamespace(get_hermes_home=lambda: str(home)))
     spec.loader.exec_module(module)
     return module
 
@@ -76,7 +77,7 @@ class Drm12TtlExpirationTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.audit_path.read_text(encoding="utf-8").splitlines()]
 
-    def _auto_entry(self, created_at: float | None = None, **extra) -> dict:
+    def _auto_entry(self, created_at: float | str | None = None, **extra) -> dict:
         entry = {"mappings": {"high": "medium"}, "manual": False, "reasoning_level": "high"}
         if created_at is not None:
             entry["created_at"] = created_at

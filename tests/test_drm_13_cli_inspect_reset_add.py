@@ -22,6 +22,7 @@ import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 _CLI_PATH = Path(__file__).resolve().parents[1] / "dynamic-request-modifier" / "cli.py"
@@ -40,7 +41,7 @@ def _load_plugin(home: Path, cache_path: Path, name: str = "drm_cli_plugin"):
     spec = importlib.util.spec_from_file_location(name, _PLUGIN_INIT)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
-    sys.modules["hermes_constants"] = types.SimpleNamespace(get_hermes_home=lambda: str(home))
+    sys.modules["hermes_constants"] = cast(types.ModuleType, types.SimpleNamespace(get_hermes_home=lambda: str(home)))
     with mock.patch.dict(
         "os.environ",
         {
@@ -199,7 +200,7 @@ class Drm13CliTests(unittest.TestCase):
         self.assertNotIn("anthropic/qwen4-35b", entries)
 
     def test_add_case_insensitive_levels(self) -> None:
-        rc, out, _ = self._run(self.cli.cmd_add, self.mod, "qwen4-35b", "HIGH", "Medium")
+        rc, _out, _ = self._run(self.cli.cmd_add, self.mod, "qwen4-35b", "HIGH", "Medium")
         self.assertEqual(rc, 0)
         entries = self._read_cache()
         self.assertEqual(entries["qwen4-35b"]["mappings"], {"high": "medium"})
@@ -274,15 +275,13 @@ class Drm13CliTests(unittest.TestCase):
         self.assertIn("invalid", err)
 
     def test_main_no_subcommand_exits_2(self) -> None:
-        with self.assertRaises(SystemExit) as ctx:
-            with mock.patch.object(self.cli, "_load_plugin", return_value=self.mod):
-                self.cli.main([])
+        with self.assertRaises(SystemExit) as ctx, mock.patch.object(self.cli, "_load_plugin", return_value=self.mod):
+            self.cli.main([])
         self.assertEqual(ctx.exception.code, 2)
 
     def test_main_unknown_subcommand_exits_2(self) -> None:
-        with self.assertRaises(SystemExit) as ctx:
-            with mock.patch.object(self.cli, "_load_plugin", return_value=self.mod):
-                self.cli.main(["frobnicate"])
+        with self.assertRaises(SystemExit) as ctx, mock.patch.object(self.cli, "_load_plugin", return_value=self.mod):
+            self.cli.main(["frobnicate"])
         self.assertEqual(ctx.exception.code, 2)
 
 
