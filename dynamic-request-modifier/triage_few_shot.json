@@ -42,5 +42,9 @@
   {
     "prompt": "refactor auth middleware across 5 files and add unit tests",
     "effort": "HIGH"
+  },
+  {
+    "prompt": "what is the capital of Japan?",
+    "effort": "NONE"
   }
 ]

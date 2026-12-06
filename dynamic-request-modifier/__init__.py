@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import logging
 import os
 import re
+import threading
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -19,12 +21,57 @@ logger = logging.getLogger("hermes.plugin.dynamic_request_modifier")
 MODIFIER_ENDPOINT = os.environ.get("DYNAMIC_REQUEST_MODIFIER_ENDPOINT", "").strip()
 MODIFIER_MODEL = os.environ.get("DYNAMIC_REQUEST_MODIFIER_MODEL", "").strip()
 CLEAN_FOLLOWUP_MODE = os.environ.get("DYNAMIC_REQUEST_MODIFIER_CLEAN_FOLLOWUP", "step_down").strip().lower()
+THINKING_WITH_TOOLS = os.environ.get("DYNAMIC_REQUEST_MODIFIER_THINKING_WITH_TOOLS", "auto").strip().lower()
+DEFAULT_SKIP_MODELS = "hermes-routing,hermes-fast,hermes-ops,hermes-compact,hermes-vision-low"
+SKIP_MODELS: set[str] = {
+    m.strip().lower()
+    for m in os.environ.get("DYNAMIC_REQUEST_MODIFIER_SKIP_MODELS", DEFAULT_SKIP_MODELS).split(",")
+    if m.strip()
+}
+# Model-specific effort remapping: pattern:from_level=to_level (comma-separated)
+# Example: "qwen4:medium=low,hermes-vision:medium=low"
+EFFORT_REMAP_RAW = os.environ.get("DYNAMIC_REQUEST_MODIFIER_EFFORT_REMAP", "").strip()
+EFFORT_REMAP: list[tuple[str, str, str]] = []
+for _entry in EFFORT_REMAP_RAW.split(","):
+    _entry = _entry.strip()
+    if not _entry or ":" not in _entry or "=" not in _entry:
+        continue
+    _pattern, _levels = _entry.split(":", 1)
+    _from, _to = _levels.split("=", 1)
+    _pattern = _pattern.strip().lower()
+    _from = _from.strip().lower()
+    _to = _to.strip().lower()
+    if _pattern and _from and _to:
+        EFFORT_REMAP.append((_pattern, _from, _to))
+
+# DRM-12/DRM-13: persistent effort remapping cache with TTL expiration and manual overrides.
+# Entries are stored as JSON at $HERMES_HOME/cache/effort_remap.json (or EFFORT_CACHE_PATH).
+# Auto-detected entries expire after EFFORT_CACHE_TTL seconds; manual entries (added via
+# `hermes drm add`) are exempt from TTL until `hermes drm reset` clears them.
+EFFORT_CACHE_TTL_RAW = os.environ.get("DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_TTL", "3600").strip()
+try:
+    EFFORT_CACHE_TTL = int(EFFORT_CACHE_TTL_RAW)
+except ValueError:
+    EFFORT_CACHE_TTL = 3600
+EFFORT_CACHE_PATH_RAW = os.environ.get("DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_PATH", "").strip()
+VALID_EFFORT_LEVELS = ("none", "low", "medium", "high")
+
 AUX_TASK = "dynamic_request_modifier"
 PLUGIN_DIR = Path(__file__).parent
 FEW_SHOT_FILE = PLUGIN_DIR / "triage_few_shot.json"
 
+MAX_CLASSIFIER_PROMPT_CHARS = 800
+_CLASSIFIER_HEAD_CHARS = 600
+_CLASSIFIER_TAIL_CHARS = 200
+
 _PLUGIN_CTX: Any = None
-_TURN_EFFORT_CACHE: Dict[tuple[str, str], str] = {}
+_STATE_LOCK = threading.Lock()
+_TURN_EFFORT_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
+# DRM-11: model identity tracking. _TURN_EFFORT_MODEL records which model produced each
+# cached effort entry so entries can be purged when the provider switches models;
+# _LAST_RESPONSE_MODEL holds the model observed in the most recent LLM response.
+_TURN_EFFORT_MODEL: Dict[tuple[str, str], str] = {}
+_LAST_RESPONSE_MODEL: str = ""
 _MAX_TURN_CACHE = 256
 _PROFILE_CONFIG_CACHE: Dict[str, tuple[int, str]] = {}
 
@@ -41,9 +88,10 @@ def _profile_pinned_reasoning_effort() -> str:
     except OSError:
         return ""
     key = str(cfg_path)
-    cached = _PROFILE_CONFIG_CACHE.get(key)
-    if cached is not None and cached[0] == mtime_ns:
-        return cached[1]
+    with _STATE_LOCK:
+        cached = _PROFILE_CONFIG_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1]
 
     pinned = ""
     try:
@@ -75,7 +123,8 @@ def _profile_pinned_reasoning_effort() -> str:
     except Exception as exc:
         logger.debug("Failed to read profile config %s: %s", cfg_path, exc)
 
-    _PROFILE_CONFIG_CACHE[key] = (mtime_ns, pinned)
+    with _STATE_LOCK:
+        _PROFILE_CONFIG_CACHE[key] = (mtime_ns, pinned)
     return pinned
 
 FAST_NONE_PROMPTS = {
@@ -92,9 +141,315 @@ EFFORT_BUDGETS: Dict[str, int] = {
 
 _LOCAL_EXTRA_BODY_PROVIDERS = {"local", "custom", "openai_compat", "llama_cpp", ""}
 _TOOL_ERROR_RE = re.compile(
-    r"(?:traceback \(most recent call last\)|syntaxerror:|\"success\"\s*:\s*false|\"error\"\s*:(?!\s*(?:null\b|false\b|\"\"\s*[,}]))|command exited with code [1-9]|returned non-zero exit status)",
+    r"(?:traceback \(most recent call last\)|syntaxerror:|\"success\"\s*:\s*false|\"error\"\s*:(?!\s*(?:null\b|false\b|\"\"\s*[,}]))|\"exit_code\"\s*:\s*-?[1-9]\d*|command exited with code -?[1-9]|returned non-zero exit status)",
     re.IGNORECASE,
 )
+_MEMORY_CONTEXT_RE = re.compile(r"<\s*memory-context\s*>[\s\S]*?</\s*memory-context\s*>", re.IGNORECASE)
+_MEMORY_FENCE_TAG_RE = re.compile(r"</?\s*memory-context\s*>", re.IGNORECASE)
+_SYSTEM_REMINDER_RE = re.compile(r"<\s*system-reminder\s*>[\s\S]*?</\s*system-reminder\s*>", re.IGNORECASE)
+_RECALL_SYSTEM_NOTE_RE = re.compile(
+    r"\[System note:\s*The following is recalled memory context,[^\]]*\]\s*",
+    re.IGNORECASE,
+)
+_LEADING_TIMESTAMP_RE = re.compile(
+    r"^\[(?:[A-Z][a-z]{2}\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\s+[A-Za-z0-9_+\-/:]+)?|\d{4}-\d{2}-\d{2}T[^\]]+)\]\s*"
+)
+_BG_REVIEW_PROMPT_PREFIX = "Review the conversation above and "
+_EFFORT_WORD_RE = re.compile(r"\b(NONE|LOW|MEDIUM|HIGH)\b")
+
+
+def _strip_injected_prompt_wrappers(text: str) -> str:
+    """Strip Hermes memory/system wrappers and leading gateway timestamps from user text."""
+    cleaned = _MEMORY_CONTEXT_RE.sub("", text or "")
+    cleaned = _SYSTEM_REMINDER_RE.sub("", cleaned)
+    cleaned = _RECALL_SYSTEM_NOTE_RE.sub("", cleaned)
+    cleaned = _MEMORY_FENCE_TAG_RE.sub("", cleaned).lstrip()
+    while cleaned:
+        stripped = _LEADING_TIMESTAMP_RE.sub("", cleaned, count=1)
+        if stripped == cleaned:
+            break
+        cleaned = stripped.lstrip()
+    return cleaned.strip()
+
+
+def _truncate_for_classifier(prompt: str, max_chars: int = MAX_CLASSIFIER_PROMPT_CHARS) -> str:
+    """Bound prompt length sent to the classifier while keeping head intent and trailing ask."""
+    if len(prompt) <= max_chars:
+        return prompt
+    head_chars = _CLASSIFIER_HEAD_CHARS if max_chars == MAX_CLASSIFIER_PROMPT_CHARS else max(1, (max_chars * 3) // 4)
+    tail_chars = _CLASSIFIER_TAIL_CHARS if max_chars == MAX_CLASSIFIER_PROMPT_CHARS else max(1, max_chars - head_chars)
+    return f"{prompt[:head_chars].rstrip()}\n...\n{prompt[-tail_chars:].lstrip()}"
+
+
+def _normalize_model_name(model: str) -> str:
+    m = (model or "").strip().lower()
+    return m.rsplit("/", 1)[-1] if "/" in m else m
+
+
+def _should_skip_model(target_model: str) -> bool:
+    """Return True when target_model is a non-reasoning model or matches MODIFIER_MODEL."""
+    raw = (target_model or "").strip().lower()
+    if not raw:
+        return False
+    norm = _normalize_model_name(raw)
+    if raw in SKIP_MODELS or norm in SKIP_MODELS:
+        return True
+    mod_raw = MODIFIER_MODEL.strip().lower()
+    if mod_raw and (raw == mod_raw or norm == _normalize_model_name(mod_raw)):
+        return True
+    return False
+
+
+def _remap_effort_for_model(model: str, effort: str) -> str:
+    """Apply model-specific effort remapping if configured (e.g., qwen4:medium=low)."""
+    if not model or not EFFORT_REMAP:
+        return effort
+    raw = model.strip().lower()
+    norm = _normalize_model_name(raw)
+    for pattern, from_level, to_level in EFFORT_REMAP:
+        if effort == from_level and (pattern in raw or pattern in norm):
+            return to_level
+    return effort
+
+
+# ---------------------------------------------------------------------------
+# Persistent effort remapping cache (DRM-12 TTL expiration, DRM-13 CLI control)
+# ---------------------------------------------------------------------------
+# The cache maps a normalized model name to an entry:
+#   {
+#     "mappings": {from_effort: to_effort, ...},
+#     "manual": bool,            # True when added via `hermes drm add` (TTL-exempt)
+#     "reasoning_level": str,    # original effort level that triggered the remap
+#     "created_at": float        # unix timestamp (seconds)
+#   }
+# Auto-detected entries (manual=False) expire after EFFORT_CACHE_TTL seconds on load;
+# manual entries persist until `hermes drm reset`.
+
+
+def _get_remap_cache_file() -> Path:
+    """Return the path to the persistent effort remapping cache JSON (DRM-12/DRM-13)."""
+    if EFFORT_CACHE_PATH_RAW:
+        return Path(EFFORT_CACHE_PATH_RAW)
+    return Path(get_hermes_home()) / "cache" / "effort_remap.json"
+
+
+def _load_remap_cache() -> Dict[str, Any]:
+    """Load the effort remapping cache, expiring stale auto entries (DRM-12).
+
+    Returns the cache dict keyed by normalized model name. Non-manual entries older
+    than ``EFFORT_CACHE_TTL`` seconds are dropped and an audit event is logged. Manual
+    entries are never expired by TTL. A missing or corrupt file yields an empty cache.
+    """
+    cache_file = _get_remap_cache_file()
+    if not cache_file.exists():
+        return {}
+    try:
+        with open(cache_file, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.debug("Failed to read effort remapping cache %s: %s", cache_file, exc)
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+
+    now = time.time()
+    expired: List[str] = []
+    cleaned: Dict[str, Any] = {}
+    for model, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("manual"):
+            cleaned[model] = entry
+            continue
+        created_at = entry.get("created_at")
+        if not isinstance(created_at, (int, float)):
+            # Missing/invalid timestamp: treat as auto entry and expire it.
+            expired.append(model)
+            continue
+        if (now - created_at) > EFFORT_CACHE_TTL:
+            expired.append(model)
+            continue
+        cleaned[model] = entry
+
+    if expired:
+        _log_audit_event("effort_remap_ttl_expiry", expired=sorted(expired), count=len(expired))
+        logger.info(
+            "dynamic_request_modifier: expired %d effort remapping cache entries (TTL %ds)",
+            len(expired),
+            EFFORT_CACHE_TTL,
+        )
+        # Persist the cleaned cache so expired entries do not reappear on next load.
+        _save_remap_cache(cleaned)
+    return cleaned
+
+
+def _save_remap_cache(cache: Dict[str, Any]) -> None:
+    """Atomically write the effort remapping cache to disk (DRM-12/DRM-13)."""
+    cache_file = _get_remap_cache_file()
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_file = cache_file.with_suffix(".json.tmp")
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2, sort_keys=True)
+        tmp_file.replace(cache_file)
+    except OSError as exc:
+        logger.debug("Failed to write effort remapping cache %s: %s", cache_file, exc)
+
+
+def _record_remap(
+    model: str,
+    from_level: str,
+    to_level: str,
+    reasoning_level: str = "",
+    manual: bool = False,
+) -> Dict[str, Any]:
+    """Record (or update) an effort remapping entry in the persistent cache (DRM-12/DRM-13).
+
+    ``model`` is normalized via :func:`_normalize_model_name`. Manual entries are marked
+    ``manual=True`` and are exempt from TTL expiration. Returns the updated entry.
+    """
+    norm = _normalize_model_name(model)
+    from_level = (from_level or "").strip().lower()
+    to_level = (to_level or "").strip().lower()
+    reasoning_level = (reasoning_level or from_level).strip().lower()
+    with _STATE_LOCK:
+        cache = _load_remap_cache()
+        entry = cache.get(norm)
+        if not isinstance(entry, dict):
+            entry = {"mappings": {}, "manual": False, "reasoning_level": reasoning_level, "created_at": time.time()}
+        mappings = entry.get("mappings")
+        if not isinstance(mappings, dict):
+            mappings = {}
+        mappings[from_level] = to_level
+        entry["mappings"] = mappings
+        # A manual override always wins; auto detection never downgrades a manual entry.
+        if manual:
+            entry["manual"] = True
+        entry["reasoning_level"] = reasoning_level
+        entry["created_at"] = time.time()
+        cache[norm] = entry
+        _save_remap_cache(cache)
+        return entry
+
+
+def _clear_remap_cache() -> int:
+    """Remove every effort remapping cache entry (auto and manual); return the count (DRM-13)."""
+    with _STATE_LOCK:
+        cache = _load_remap_cache()
+        count = len(cache)
+        if count:
+            _save_remap_cache({})
+            _log_audit_event("effort_remap_reset", removed=count)
+        return count
+
+
+def _apply_remap_cache(model: str, effort: str) -> str:
+    """Apply a persisted effort remapping for ``model`` if one is cached (DRM-12/DRM-13).
+
+    Manual overrides take precedence over auto-detected entries. Returns the (possibly
+    remapped) effort level. Never raises: a missing cache or entry is a no-op.
+    """
+    if not model or not effort:
+        return effort
+    norm = _normalize_model_name(model)
+    if not norm:
+        return effort
+    cache = _load_remap_cache()
+    entry = cache.get(norm)
+    if not isinstance(entry, dict):
+        return effort
+    mappings = entry.get("mappings")
+    if not isinstance(mappings, dict):
+        return effort
+    remapped = mappings.get(effort)
+    if isinstance(remapped, str) and remapped:
+        return remapped
+    return effort
+
+
+def _invalidate_model_cache(old_model: str) -> int:
+    """Purge every turn-effort cache entry recorded under ``old_model`` (DRM-11).
+
+    Effort remapping is model-specific, so entries cached while ``old_model`` served
+    the request are stale once the provider switches models. Returns the number of
+    purged entries.
+    """
+    old_norm = _normalize_model_name(old_model)
+    if not old_norm:
+        return 0
+    purged_keys: List[tuple[str, str]] = []
+    with _STATE_LOCK:
+        for key, model in list(_TURN_EFFORT_MODEL.items()):
+            if _normalize_model_name(model) == old_norm:
+                purged_keys.append(key)
+        for key in purged_keys:
+            _TURN_EFFORT_CACHE.pop(key, None)
+            _TURN_EFFORT_MODEL.pop(key, None)
+    return len(purged_keys)
+
+
+def _check_model_identity_change(new_model: str) -> None:
+    """Compare the response model against the last observed one; invalidate on change (DRM-11)."""
+    global _LAST_RESPONSE_MODEL
+    new_model = (new_model or "").strip()
+    if not new_model:
+        return
+    with _STATE_LOCK:
+        old_model = _LAST_RESPONSE_MODEL
+    if old_model and _normalize_model_name(old_model) != _normalize_model_name(new_model):
+        purged = _invalidate_model_cache(old_model)
+        message = f"[DRM] Invalidation: {old_model} → {new_model}"
+        _log_audit_event(
+            "model_identity_change",
+            old_model=old_model,
+            new_model=new_model,
+            purged=purged,
+            message=message,
+        )
+        logger.info(
+            "dynamic_request_modifier: model identity change %s -> %s, purged %d cache entries",
+            old_model,
+            new_model,
+            purged,
+        )
+    with _STATE_LOCK:
+        _LAST_RESPONSE_MODEL = new_model
+
+
+def _on_llm_response(request: Dict[str, Any], next_call: Any, **context: Any) -> Any:
+    """llm_execution middleware: observe the provider response and detect model identity changes (DRM-11).
+
+    When the provider serves the request from a different model than the one that
+    produced the cached effort remapping (e.g. a fallback/redirect switch such as
+    Qwen4 -> Swift), the cached entries for the old model are stale and are purged.
+    The response itself is never modified.
+    """
+    response = next_call()
+    try:
+        new_model = ""
+        if isinstance(response, dict):
+            new_model = str(response.get("model") or "")
+        elif response is not None:
+            new_model = str(getattr(response, "model", "") or "")
+        if new_model:
+            _check_model_identity_change(new_model)
+    except Exception as exc:
+        logger.debug("dynamic_request_modifier: model identity check failed: %s", exc)
+    return response
+
+
+def _is_background_review(clean_prompt: str) -> bool:
+    return threading.current_thread().name.startswith("bg-review") or clean_prompt.startswith(_BG_REVIEW_PROMPT_PREFIX)
+
+
+def _thinking_with_tools_flag() -> Optional[bool]:
+    """Map THINKING_WITH_TOOLS to chat_template_kwargs.auto_disable_thinking_with_tools, or None to omit."""
+    val = THINKING_WITH_TOOLS.strip().lower()
+    if val in ("true", "1", "yes"):
+        return False
+    if val in ("false", "0", "no"):
+        return True
+    return None
 
 
 def _load_few_shot_examples() -> str:
@@ -111,24 +466,27 @@ def _load_few_shot_examples() -> str:
 
 
 def _parse_effort(raw_text: str) -> str:
-    word = (raw_text or "").strip().upper()
-    for candidate in ("NONE", "LOW", "MEDIUM", "HIGH"):
-        if candidate in word:
-            return candidate.lower()
-    return "medium"
+    match = _EFFORT_WORD_RE.search((raw_text or "").strip().upper())
+    return match.group(1).lower() if match else "medium"
 
 
 def _classify_effort(prompt: str) -> tuple[str, float]:
     few_shot = _load_few_shot_examples()
+    bounded_prompt = _truncate_for_classifier(prompt)
     system_msg = (
-        "You are a strict, ultra-fast intent classifier. Classify the user prompt's required reasoning effort into exactly ONE word: "
-        "NONE (greetings, simple yes/no, trivial facts), "
-        "LOW (quick commands, git status, file cat, single tool check), "
-        "MEDIUM (standard coding, writing functions, general tasks), or "
+        "You are a strict, ultra-fast intent classifier. Do NOT answer the user's input. "
+        "Classify the user prompt's required reasoning effort into exactly ONE uppercase word: "
+        "NONE (greetings, acknowledgments, simple yes/no, trivial facts), "
+        "LOW (quick commands, git status, file cat, single status/sensor/tool check), "
+        "MEDIUM (standard coding, single-file edits, writing functions, explanations, general tasks), or "
         "HIGH (multi-step planning, systems architecture, debugging traces, deep research). "
-        "Reply with ONLY that single uppercase word."
+        "Reply with ONLY one word: NONE, LOW, MEDIUM, or HIGH."
     )
-    user_content = f"{few_shot}\n\nInput: {prompt}\nClassification:" if few_shot else f"Input: {prompt}\nClassification:"
+    user_content = (
+        f"{few_shot}\n\nInput: {bounded_prompt}\nClassification:"
+        if few_shot
+        else f"Input: {bounded_prompt}\nClassification:"
+    )
     messages = [
         {"role": "system", "content": system_msg},
         {"role": "user", "content": user_content},
@@ -189,6 +547,19 @@ def _log_triage(prompt: str, effort: str, dt_ms: float, source: str, session_id:
         logger.debug("Failed to write triage audit log: %s", exc)
 
 
+def _log_audit_event(event: str, **fields: Any) -> None:
+    """Append a non-triage event (e.g. DRM-11 model invalidation) to the audit JSONL."""
+    try:
+        audit_file = _get_audit_log_file()
+        audit_file.parent.mkdir(parents=True, exist_ok=True)
+        entry: Dict[str, Any] = {"timestamp": datetime.now(timezone.utc).isoformat(), "event": event}
+        entry.update(fields)
+        with open(audit_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except Exception as exc:
+        logger.debug("Failed to write audit event %s: %s", event, exc)
+
+
 def _last_tool_had_error(messages: List[Dict[str, Any]]) -> bool:
     """Check trailing tool result messages since the last assistant turn for errors."""
     for msg in reversed(messages):
@@ -202,33 +573,57 @@ def _last_tool_had_error(messages: List[Dict[str, Any]]) -> bool:
     return False
 
 
-def _apply_effort(request: Dict[str, Any], effort: str, provider: str = "") -> Dict[str, Any]:
-    """Set reasoning_effort and (for local/llama-server providers) per-request budget + enable_thinking."""
-    request["reasoning_effort"] = effort
+def _apply_effort(request: Dict[str, Any], effort: str, provider: str = "", model: str = "") -> Dict[str, Any]:
+    """Set reasoning controls: preserve KV prefix on local/llama-server via thinking_budget_tokens only."""
+    # Apply persisted effort remapping cache (manual overrides + auto-detected entries, DRM-12/DRM-13).
+    # The cache takes precedence; static EFFORT_REMAP env rules are a fallback when nothing is cached.
+    remapped = _apply_remap_cache(model, effort)
+    if remapped == effort:
+        remapped = _remap_effort_for_model(model, effort)
+    effort = remapped
     if (provider or "").lower() in _LOCAL_EXTRA_BODY_PROVIDERS:
+        # Keep system-prompt template tokens invariant across Turn 1 and follow-ups so KV prefix reuse stays ~99%.
+        if str(request.get("reasoning_effort") or "").strip().lower() == "auto":
+            request["reasoning_effort"] = "medium"
         extra_body = dict(request.get("extra_body") or {})
         extra_body["thinking_budget_tokens"] = EFFORT_BUDGETS.get(effort, 1024)
         ctk = dict(extra_body.get("chat_template_kwargs") or {})
-        ctk["enable_thinking"] = effort != "none"
+        ctk["enable_thinking"] = True
+        auto_disable = _thinking_with_tools_flag()
+        if auto_disable is not None:
+            ctk["auto_disable_thinking_with_tools"] = auto_disable
         extra_body["chat_template_kwargs"] = ctk
         request["extra_body"] = extra_body
+        return {"request": request}
+
+    request["reasoning_effort"] = effort
     return {"request": request}
 
 
 def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[str, Any]]:
     provider = str(context.get("provider") or "").strip().lower()
 
-    # 1. Honor explicit reasoning if pinned in profile config or overridden on the wire.
+    # 1. Honor explicit reasoning if pinned in profile config, targeting a skipped model,
+    #    overridden on the wire, or explicitly disabled via enable_thinking=False.
     #    On local/custom providers, Hermes's CustomProfile fills reasoning_effort="medium" when unset.
     if _profile_pinned_reasoning_effort():
+        return None
+    target_model = str(context.get("model") or request.get("model") or "").strip()
+    if target_model and _should_skip_model(target_model):
         return None
     allowed_defaults = ("", "auto", "medium") if provider in _LOCAL_EXTRA_BODY_PROVIDERS else ("", "auto")
     wire_effort = str(request.get("reasoning_effort") or "").strip().lower()
     if wire_effort not in allowed_defaults:
         return None
-    eb_effort = str((request.get("extra_body") or {}).get("reasoning_effort") or "").strip().lower()
+    extra_body = request.get("extra_body") or {}
+    raw_eb_effort = extra_body.get("reasoning_effort") if isinstance(extra_body, dict) else ""
+    eb_effort = str(raw_eb_effort or "").strip().lower()
     if eb_effort not in allowed_defaults:
         return None
+    if isinstance(extra_body, dict):
+        ctk = extra_body.get("chat_template_kwargs") or {}
+        if isinstance(ctk, dict) and ctk.get("enable_thinking") is False:
+            return None
 
     session_id = str(context.get("session_id") or "")
     turn_id = str(context.get("turn_id") or "")
@@ -237,8 +632,14 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
 
     # 2. Tool-loop phase awareness: reuse Turn-1 classification without re-querying classifier.
     #    Keep/escalate effort after tool errors; step down cleanly based on CLEAN_FOLLOWUP_MODE.
-    if cache_key and cache_key in _TURN_EFFORT_CACHE:
-        base_effort = _TURN_EFFORT_CACHE[cache_key]
+    base_effort: Optional[str] = None
+    if cache_key:
+        with _STATE_LOCK:
+            if cache_key in _TURN_EFFORT_CACHE:
+                base_effort = _TURN_EFFORT_CACHE[cache_key]
+                _TURN_EFFORT_CACHE.move_to_end(cache_key)
+
+    if base_effort is not None:
         had_error = _last_tool_had_error(messages)
         if had_error:
             effort = "low" if base_effort == "none" else base_effort
@@ -252,71 +653,88 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
             else:
                 effort = "none"
         logger.info(
-            "dynamic_request_modifier: followup session=%s base=%s effort=%s budget=%s enable_thinking=%s had_error=%s mode=%s",
+            "dynamic_request_modifier: followup session=%s model=%s base=%s effort=%s budget=%s enable_thinking=%s thinking_with_tools=%s had_error=%s mode=%s",
             session_id,
+            target_model or "-",
             base_effort,
             effort,
             EFFORT_BUDGETS.get(effort, 1024),
-            effort != "none",
+            True if provider in _LOCAL_EXTRA_BODY_PROVIDERS else effort != "none",
+            THINKING_WITH_TOOLS.strip().lower(),
             had_error,
             CLEAN_FOLLOWUP_MODE,
         )
-        return _apply_effort(request, effort, provider)
+        return _apply_effort(request, effort, provider, target_model)
 
-    # 3. Extract the last user message
-    user_prompt = ""
+    # 3. Extract the last user message and strip Hermes-injected context/timestamp wrappers
+    raw_user_prompt = ""
     for msg in reversed(messages):
         if msg.get("role") == "user":
             content = msg.get("content")
             if isinstance(content, str):
-                user_prompt = content.strip()
+                raw_user_prompt = content.strip()
             elif isinstance(content, list):
                 parts = [
                     part.get("text", "").strip()
                     for part in content
                     if isinstance(part, dict) and part.get("type") == "text"
                 ]
-                user_prompt = " ".join(p for p in parts if p)
+                raw_user_prompt = " ".join(p for p in parts if p)
             break
 
+    user_prompt = _strip_injected_prompt_wrappers(raw_user_prompt)
     if not user_prompt:
         return None
 
-    clean_lower = user_prompt.lower()
     dt = 0.0
-    # 4. Fast path for trivial greetings and commands (0ms)
-    if clean_lower in FAST_NONE_PROMPTS or len(clean_lower) < 8:
-        effort = "none"
-        source = "fast_path"
-        _log_triage(user_prompt, effort, 0.0, source, session_id)
+    # 4. Bypass classifier and audit log for automated background memory/skill reviews
+    if _is_background_review(user_prompt):
+        if provider not in _LOCAL_EXTRA_BODY_PROVIDERS:
+            return None
+        effort = "low"
+        source = "bg_review"
     else:
-        # 5. Fast classification via configured auxiliary/classifier model
-        try:
-            effort, dt = _classify_effort(user_prompt)
-            source = "classifier_endpoint"
-            _log_triage(user_prompt, effort, dt, source, session_id)
-        except Exception as exc:
-            logger.warning("Dynamic request classification failed (%s), falling back to medium", exc)
-            effort = "medium"
-            source = "fallback"
+        clean_lower = user_prompt.lower()
+        clean_trimmed = clean_lower.rstrip("!.?,").strip()
+        # 5. Fast path for trivial greetings and commands (0ms)
+        if clean_lower in FAST_NONE_PROMPTS or clean_trimmed in FAST_NONE_PROMPTS or len(clean_lower) < 8:
+            effort = "none"
+            source = "fast_path"
+            _log_triage(user_prompt, effort, 0.0, source, session_id)
+        else:
+            # 6. Fast classification via configured auxiliary/classifier model
+            try:
+                effort, dt = _classify_effort(user_prompt)
+                source = "classifier_endpoint"
+                _log_triage(user_prompt, effort, dt, source, session_id)
+            except Exception as exc:
+                logger.warning("Dynamic request classification failed (%s), falling back to medium", exc)
+                effort = "medium"
+                source = "fallback"
 
     logger.info(
-        "dynamic_request_modifier: turn1 session=%s provider=%s effort=%s budget=%s enable_thinking=%s source=%s latency_ms=%.1f",
+        "dynamic_request_modifier: turn1 session=%s model=%s provider=%s effort=%s budget=%s enable_thinking=%s thinking_with_tools=%s source=%s latency_ms=%.1f",
         session_id,
+        target_model or "-",
         provider or "-",
         effort,
         EFFORT_BUDGETS.get(effort, 1024),
-        effort != "none",
+        True if provider in _LOCAL_EXTRA_BODY_PROVIDERS else effort != "none",
+        THINKING_WITH_TOOLS.strip().lower(),
         source,
         dt,
     )
 
     if cache_key:
-        if len(_TURN_EFFORT_CACHE) >= _MAX_TURN_CACHE:
-            _TURN_EFFORT_CACHE.clear()
-        _TURN_EFFORT_CACHE[cache_key] = effort
+        with _STATE_LOCK:
+            _TURN_EFFORT_CACHE[cache_key] = effort
+            _TURN_EFFORT_CACHE.move_to_end(cache_key)
+            _TURN_EFFORT_MODEL[cache_key] = target_model
+            while len(_TURN_EFFORT_CACHE) > _MAX_TURN_CACHE:
+                _evicted_key, _ = _TURN_EFFORT_CACHE.popitem(last=False)
+                _TURN_EFFORT_MODEL.pop(_evicted_key, None)
 
-    return _apply_effort(request, effort, provider)
+    return _apply_effort(request, effort, provider, target_model)
 
 
 def _handle_triage_command(raw_args: str) -> str:
@@ -372,4 +790,5 @@ def register(ctx) -> None:
             defaults={"timeout": 2},
         )
     ctx.register_middleware("llm_request", _on_llm_request)
+    ctx.register_middleware("llm_execution", _on_llm_response)
     ctx.register_command("triage", handler=_handle_triage_command, description="Inspect dynamic request modifier statistics or test prompt classification.")
