@@ -1,7 +1,7 @@
 ---
-spec_version: 1
+spec_version: 2
 plugin: dynamic-request-modifier
-version: 1.0.0
+version: 1.1.0
 kind: standalone
 entrypoints:
   hooks: []
@@ -71,6 +71,16 @@ config:
       read_at: import
       default: ""
       description: Comma-separated model-specific effort remapping rules in format `pattern:from_level=to_level` (e.g., `qwen4:medium=low,hermes-vision:medium=low`). Applied after classification to map unsupported effort levels to valid ones for specific models. Pattern matches as substring against raw or normalized model name.
+    - name: DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_TTL
+      required: false
+      read_at: import
+      default: "3600"
+      description: TTL in seconds for effort remapping cache entries. Entries older than this are expired on load. Manual overrides (added via CLI) are exempt from TTL expiration. Default 3600 (1 hour).
+    - name: DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_PATH
+      required: false
+      read_at: import
+      default: ""
+      description: Custom path for effort remapping cache file. Default is `$HERMES_HOME/cache/effort_remap.json`. If empty, uses default path.
   files:
     - path: triage_few_shot.json
       mode: read
@@ -163,6 +173,18 @@ expected_behavior:
     level: MUST
     summary: Strip Hermes <memory-context>, <system-reminder>, recalled-memory [System note], and leading gateway timestamps before fast_path matching and audit logging; truncate prompts to 800 chars before classifier calls; parse classifier output with word-boundary matching; evict _TURN_EFFORT_CACHE via LRU under a lock.
     verified_by: test_drm_10_strips_wrappers_truncates_classifier_input_and_word_boundary_parse
+  - id: DRM-11
+    level: MUST
+    summary: Detect model identity changes in LLM responses (response["model"] differs from cached model) and invalidate effort remapping cache entries for the old model to prevent stale mappings after model switches.
+    verified_by: test_drm_11_model_invalidation_on_identity_change
+  - id: DRM-12
+    level: MUST
+    summary: Apply TTL-based expiration to effort remapping cache entries (default 3600s); manual overrides added via CLI are exempt from TTL expiration; expired entries are removed on cache load with audit logging.
+    verified_by: test_drm_12_ttl_expiration_with_manual_exempt
+  - id: DRM-13
+    level: MUST
+    summary: Provide CLI commands for manual cache inspection and control: `hermes drm inspect` (show cache with reasoning_level), `hermes drm reset` (clear all mappings), `hermes drm add <model> <from> <to>` (force manual override exempt from TTL).
+    verified_by: test_drm_13_cli_inspect_reset_add
 undefined_behavior:
   - id: DRM-U01
     area: Explicit /reasoning medium on local providers
@@ -222,6 +244,8 @@ undefined_behavior:
 
 `dynamic-request-modifier` intercepts outbound Hermes Agent LLM calls via `llm_request` middleware, classifies Turn-1 reasoning complexity when no static/session override or skipped model is active, and translates `none` / `low` / `medium` / `high` into provider-appropriate parameters. On local `llama-server` routes, it preserves KV prefix caching by keeping `reasoning_effort` and `chat_template_kwargs.enable_thinking=true` invariant across turns while modulating `extra_body.thinking_budget_tokens` (`0`/`384`/`1024`/`2048`) and optionally `auto_disable_thinking_with_tools`. Clean tool-loop follow-ups reuse LRU-cached Turn-1 classifications and step down reasoning budget without extra classifier calls.
 
+**Version 1.1.0 additions:** The plugin now includes automatic effort remapping detection with model identity change invalidation, TTL-based cache expiration (default 3600s), and CLI commands for manual cache inspection and control (`hermes drm inspect`, `hermes drm reset`, `hermes drm add`). These features enable adaptive handling of unsupported reasoning effort levels (e.g., Qwen4's `medium` → `low` remapping) while providing manual override capabilities for edge cases.
+
 ## Configuration
 
 - **Hermes profile keys:**
@@ -235,6 +259,8 @@ undefined_behavior:
   - `DYNAMIC_REQUEST_MODIFIER_THINKING_WITH_TOOLS` (default `"auto"`): `"auto"` omits `auto_disable_thinking_with_tools`; `"true"` injects `auto_disable_thinking_with_tools: false` (enabling thinking on tool-equipped calls); `"false"` injects `auto_disable_thinking_with_tools: true`.
   - `DYNAMIC_REQUEST_MODIFIER_SKIP_MODELS` (default `"hermes-routing,hermes-fast,hermes-ops,hermes-compact,hermes-vision-low"`): comma-separated model names bypassed by the middleware.
   - `DYNAMIC_REQUEST_MODIFIER_EFFORT_REMAP` (default `""`): comma-separated model-specific effort remapping rules in format `pattern:from_level=to_level` (e.g., `qwen4:medium=low`). Applied after classification to map unsupported effort levels to valid ones for specific models. Pattern matches as substring against raw or normalized model name.
+  - `DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_TTL` (default `"3600"`): TTL in seconds for effort remapping cache entries. Entries older than this are expired on load. Manual overrides (added via CLI) are exempt from TTL expiration.
+  - `DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_PATH` (default `""`): custom path for effort remapping cache file. Default is `$HERMES_HOME/cache/effort_remap.json`. If empty, uses default path.
 - **Files & hardcoded defaults:** reads up to `12` exemplars from `triage_few_shot.json`; truncates classifier prompts to `800` chars (`600` head + `200` tail); writes `$HERMES_HOME/logs/dynamic_request_modifier_audit.jsonl`; maps efforts to `{none: 0, low: 384, medium: 1024, high: 2048}` tokens with a `1.8s` classifier timeout and `256`-entry LRU turn cache guarded by `_STATE_LOCK`.
 
 ## Expected Behavior
@@ -248,6 +274,61 @@ undefined_behavior:
 - **DRM-08 (Per-profile audit & CLI):** Audit JSONL MUST resolve `$HERMES_HOME` dynamically, and `/triage` / `/triage test <prompt>` MUST report stats and live classifications.
 - **DRM-09 (Target-model, no-think & bg-review gates):** Skipped models (`SKIP_MODELS` / `MODIFIER_MODEL`) and requests with `enable_thinking: false` MUST return `None`; `bg-review` threads/prompts MUST skip classifier/audit (applying `low` budget on local providers, returning `None` on non-local).
 - **DRM-10 (Wrapper stripping, bounded input & LRU cache):** Hermes `<memory-context>`, `<system-reminder>`, recalled-memory `[System note: ...]`, and leading timestamps MUST be stripped before fast-path/audit; classifier inputs MUST be bounded to `800` chars; `_parse_effort()` MUST use word-boundary matching; `_TURN_EFFORT_CACHE` MUST evict LRU entries under `_STATE_LOCK`.
+- **DRM-11 (Model identity invalidation):** When `response["model"]` differs from the cached model for an effort remapping entry, the plugin MUST invalidate and purge cache entries for the old model to prevent stale mappings after model switches (e.g., Qwen4 → Swift).
+- **DRM-12 (TTL expiration):** Effort remapping cache entries MUST expire after `DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_TTL` seconds (default `3600`); manual overrides added via `hermes drm add` are exempt from TTL; expired entries MUST be removed on cache load with audit logging.
+- **DRM-13 (CLI control):** Plugin MUST provide CLI commands for manual cache inspection and control: `hermes drm inspect` (show all mappings with reasoning_level), `hermes drm reset` (clear all mappings), `hermes drm add <model> <from_level> <to_level>` (force manual override, exempt from TTL).
+
+## CLI Commands
+
+The plugin provides three CLI commands for manual cache inspection and control:
+
+### `hermes drm inspect`
+
+Displays the current effort remapping cache with metadata:
+
+```bash
+hermes drm inspect
+{
+  "qwen4": {
+    "mappings": {"medium": "low"},
+    "manual": false,
+    "reasoning_level": "medium",
+    "created_at": 1733500000.0
+  }
+}
+```
+
+- **mappings:** Dictionary of `{from_effort: to_effort}` remappings
+- **manual:** `true` if added via CLI (exempt from TTL), `false` if auto-detected
+- **reasoning_level:** The original effort level that triggered the remapping
+- **created_at:** Unix timestamp when the entry was created
+
+### `hermes drm reset`
+
+Clears all effort remapping cache entries:
+
+```bash
+hermes drm reset
+Cache reset: removed 3 entries
+```
+
+- Removes all mappings (both auto-detected and manual)
+- Useful for forcing re-detection after model updates or configuration changes
+
+### `hermes drm add <model> <from_level> <to_level>`
+
+Manually adds a remapping override:
+
+```bash
+hermes drm add qwen4 medium low
+Added manual override: qwen4 medium → low
+```
+
+- Creates a manual entry exempt from TTL expiration
+- Overrides any auto-detected mappings for the same model/effort combination
+- Persists across plugin restarts until `hermes drm reset` is called
+
+**Note:** Slash command integration (`/drm inspect`, `/drm reset`, `/drm add`) is **not currently supported** by Hermes core. CLI commands are the only interface for manual cache control. Future Hermes updates may add plugin slash command support.
 
 ## Undefined & Unmanaged Behavior
 
