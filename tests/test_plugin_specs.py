@@ -15,6 +15,17 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def _fake_hermes_constants(getter) -> types.ModuleType:
+    """Build a stand-in ``hermes_constants`` module for sys.modules injection.
+
+    Uses a real ModuleType (sys.modules values must be ModuleType) with
+    setattr so pyright does not flag dynamic attribute assignment.
+    """
+    mod = types.ModuleType("hermes_constants")
+    setattr(mod, "get_hermes_home", getter)
+    return mod
+
+
 def _load_plugin(
     plugin_name: str,
     hermes_home: Path,
@@ -31,7 +42,7 @@ def _load_plugin(
 
     getter = home_getter if home_getter is not None else (lambda: str(hermes_home))
     prev_hc = sys.modules.get("hermes_constants")
-    sys.modules["hermes_constants"] = types.SimpleNamespace(get_hermes_home=getter)
+    sys.modules["hermes_constants"] = _fake_hermes_constants(getter)
     try:
         mod_name = f"test_mod_{plugin_name.replace('-', '_')}"
         spec = importlib.util.spec_from_file_location(mod_name, ROOT / plugin_name / "__init__.py")
@@ -57,12 +68,13 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
         self.home = Path(self._tmp.name)
         self.active_home = self.home
         (self.home / "config.yaml").write_text("agent:\n  reasoning_effort: ''\n", encoding="utf-8")
-        self.mod = _load_plugin(
+        # Any: dynamically-loaded plugin module; tests monkeypatch its attributes.
+        self.mod: Any = _load_plugin(
             "dynamic-request-modifier",
             self.home,
             home_getter=lambda: str(self.active_home),
         )
-        sys.modules["hermes_constants"] = types.SimpleNamespace(get_hermes_home=lambda: str(self.active_home))
+        sys.modules["hermes_constants"] = _fake_hermes_constants(lambda: str(self.active_home))
 
     def tearDown(self) -> None:
         sys.modules.pop("hermes_constants", None)
@@ -628,12 +640,13 @@ class ToolCleanGuardSpecTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.home = Path(self._tmp.name)
         self.active_home = self.home
-        self.mod = _load_plugin(
+        # Any: dynamically-loaded plugin module; tests monkeypatch its attributes.
+        self.mod: Any = _load_plugin(
             "tool-clean-guard",
             self.home,
             home_getter=lambda: str(self.active_home),
         )
-        sys.modules["hermes_constants"] = types.SimpleNamespace(get_hermes_home=lambda: str(self.active_home))
+        sys.modules["hermes_constants"] = _fake_hermes_constants(lambda: str(self.active_home))
 
     def tearDown(self) -> None:
         sys.modules.pop("hermes_constants", None)
