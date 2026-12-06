@@ -54,7 +54,7 @@ try:
 except ValueError:
     EFFORT_CACHE_TTL = 3600
 EFFORT_CACHE_PATH_RAW = os.environ.get("DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_PATH", "").strip()
-VALID_EFFORT_LEVELS = ("none", "low", "medium", "high")
+VALID_EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh")
 
 AUX_TASK = "dynamic_request_modifier"
 PLUGIN_DIR = Path(__file__).parent
@@ -140,6 +140,9 @@ EFFORT_BUDGETS: Dict[str, int] = {
 }
 
 _LOCAL_EXTRA_BODY_PROVIDERS = {"local", "custom", "openai_compat", "llama_cpp", ""}
+# Local models whose wire reasoning_effort should normalize "auto"/"medium" to "high"
+# (Qwen4-35B-A3B wire-level compatibility: never emit "medium" to Qwen4).
+_HIGH_REASONING_LOCAL_MODELS = {"hermes-brain", "hermes-code", "hermes-research", "hermes-reasoner"}
 _TOOL_ERROR_RE = re.compile(
     r"(?:traceback \(most recent call last\)|syntaxerror:|\"success\"\s*:\s*false|\"error\"\s*:(?!\s*(?:null\b|false\b|\"\"\s*[,}]))|\"exit_code\"\s*:\s*-?[1-9]\d*|command exited with code -?[1-9]|returned non-zero exit status)",
     re.IGNORECASE,
@@ -341,6 +344,77 @@ def _clear_remap_cache() -> int:
             _save_remap_cache({})
             _log_audit_event("effort_remap_reset", removed=count)
         return count
+
+
+def _remap_local_wire_effort(model: str, level: str) -> Optional[str]:
+    """Normalize a local wire reasoning_effort level for Qwen4-35B-A3B compatibility.
+
+    Returns the wire-safe level, or None when the level must be dropped entirely
+    ("none"/"off", or a cache/env remap targeting "none"/"off"). Persisted cache and
+    EFFORT_REMAP env rules take precedence; otherwise "minimal" maps to "low" and
+    "auto"/"medium" map to "high" for _HIGH_REASONING_LOCAL_MODELS else "low".
+    """
+    s = (level or "").strip().lower()
+    if not s or s in ("none", "off"):
+        return None
+    remapped = _apply_remap_cache(model, s)
+    if remapped == s:
+        remapped = _remap_effort_for_model(model, s)
+    if remapped != s:
+        return None if remapped in ("none", "off") else remapped
+    if s == "minimal":
+        return "low"
+    if s in ("auto", "medium"):
+        return "high" if _normalize_model_name(model) in _HIGH_REASONING_LOCAL_MODELS else "low"
+    return s
+
+
+def _sanitize_local_wire_effort(request: Dict[str, Any], provider: str = "", model: str = "") -> Optional[Dict[str, Any]]:
+    """Sanitize wire reasoning_effort and nested reasoning dicts on local providers (DRM-14).
+
+    Strips nested ``reasoning`` dicts, drops reasoning_effort entirely when thinking is
+    explicitly disabled (``enable_thinking: false``), and remaps unsupported wire levels
+    via :func:`_remap_local_wire_effort`. Returns ``{"request": request}`` when the
+    request was modified, otherwise None (no-op). Non-local providers are never touched.
+    """
+    if (provider or "").lower() not in _LOCAL_EXTRA_BODY_PROVIDERS:
+        return None
+    changed = False
+    norm_model = _normalize_model_name(model or str(request.get("model") or ""))
+    if isinstance(request.get("reasoning"), dict):
+        request.pop("reasoning", None)
+        changed = True
+    extra_body = request.get("extra_body")
+    if isinstance(extra_body, dict):
+        if isinstance(extra_body.get("reasoning"), dict):
+            extra_body.pop("reasoning", None)
+            changed = True
+        ctk = extra_body.get("chat_template_kwargs")
+        if isinstance(ctk, dict) and ctk.get("enable_thinking") is False:
+            if request.pop("reasoning_effort", None) is not None:
+                changed = True
+            if extra_body.pop("reasoning_effort", None) is not None:
+                changed = True
+            return {"request": request} if changed else None
+    if "reasoning_effort" in request:
+        raw_eff = str(request.get("reasoning_effort") or "").strip().lower()
+        mapped = _remap_local_wire_effort(norm_model, raw_eff)
+        if mapped is None:
+            request.pop("reasoning_effort", None)
+            changed = True
+        elif mapped != raw_eff:
+            request["reasoning_effort"] = mapped
+            changed = True
+    if isinstance(extra_body, dict) and "reasoning_effort" in extra_body:
+        raw_eb = str(extra_body.get("reasoning_effort") or "").strip().lower()
+        mapped_eb = _remap_local_wire_effort(norm_model, raw_eb)
+        if mapped_eb is None:
+            extra_body.pop("reasoning_effort", None)
+            changed = True
+        elif mapped_eb != raw_eb:
+            extra_body["reasoning_effort"] = mapped_eb
+            changed = True
+    return {"request": request} if changed else None
 
 
 def _apply_remap_cache(model: str, effort: str) -> str:
@@ -583,9 +657,26 @@ def _apply_effort(request: Dict[str, Any], effort: str, provider: str = "", mode
     effort = remapped
     if (provider or "").lower() in _LOCAL_EXTRA_BODY_PROVIDERS:
         # Keep system-prompt template tokens invariant across Turn 1 and follow-ups so KV prefix reuse stays ~99%.
-        if str(request.get("reasoning_effort") or "").strip().lower() == "auto":
-            request["reasoning_effort"] = "medium"
+        # Normalize wire reasoning_effort for Qwen4-35B-A3B compatibility (DRM-14): never emit "medium".
+        if isinstance(request.get("reasoning"), dict):
+            request.pop("reasoning", None)
+        target_m = model or str(request.get("model") or "")
+        if "reasoning_effort" in request:
+            mapped = _remap_local_wire_effort(target_m, str(request.get("reasoning_effort") or ""))
+            if mapped is None:
+                request.pop("reasoning_effort", None)
+            else:
+                request["reasoning_effort"] = mapped
         extra_body = dict(request.get("extra_body") or {})
+        if isinstance(extra_body.get("reasoning"), dict):
+            extra_body.pop("reasoning", None)
+        if "reasoning_effort" in extra_body:
+            eb_raw = str(extra_body.get("reasoning_effort") or "").strip().lower()
+            eb_mapped = _remap_local_wire_effort(target_m, eb_raw)
+            if eb_raw in ("auto", "medium", "minimal", "none", "off") or eb_mapped is None:
+                extra_body.pop("reasoning_effort", None)
+            else:
+                extra_body["reasoning_effort"] = eb_mapped
         extra_body["thinking_budget_tokens"] = EFFORT_BUDGETS.get(effort, 1024)
         ctk = dict(extra_body.get("chat_template_kwargs") or {})
         ctk["enable_thinking"] = True
@@ -602,28 +693,29 @@ def _apply_effort(request: Dict[str, Any], effort: str, provider: str = "", mode
 
 def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[str, Any]]:
     provider = str(context.get("provider") or "").strip().lower()
+    target_model = str(context.get("model") or request.get("model") or "").strip()
 
     # 1. Honor explicit reasoning if pinned in profile config, targeting a skipped model,
     #    overridden on the wire, or explicitly disabled via enable_thinking=False.
-    #    On local/custom providers, Hermes's CustomProfile fills reasoning_effort="medium" when unset.
+    #    On local/custom providers, Hermes's CustomProfile fills reasoning_effort="medium" when unset;
+    #    sanitize the wire level (DRM-14) instead of returning bare None.
     if _profile_pinned_reasoning_effort():
-        return None
-    target_model = str(context.get("model") or request.get("model") or "").strip()
+        return _sanitize_local_wire_effort(request, provider, target_model)
     if target_model and _should_skip_model(target_model):
-        return None
+        return _sanitize_local_wire_effort(request, provider, target_model)
     allowed_defaults = ("", "auto", "medium") if provider in _LOCAL_EXTRA_BODY_PROVIDERS else ("", "auto")
     wire_effort = str(request.get("reasoning_effort") or "").strip().lower()
     if wire_effort not in allowed_defaults:
-        return None
+        return _sanitize_local_wire_effort(request, provider, target_model)
     extra_body = request.get("extra_body") or {}
     raw_eb_effort = extra_body.get("reasoning_effort") if isinstance(extra_body, dict) else ""
     eb_effort = str(raw_eb_effort or "").strip().lower()
     if eb_effort not in allowed_defaults:
-        return None
+        return _sanitize_local_wire_effort(request, provider, target_model)
     if isinstance(extra_body, dict):
         ctk = extra_body.get("chat_template_kwargs") or {}
         if isinstance(ctk, dict) and ctk.get("enable_thinking") is False:
-            return None
+            return _sanitize_local_wire_effort(request, provider, target_model)
 
     session_id = str(context.get("session_id") or "")
     turn_id = str(context.get("turn_id") or "")
@@ -684,7 +776,7 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
 
     user_prompt = _strip_injected_prompt_wrappers(raw_user_prompt)
     if not user_prompt:
-        return None
+        return _sanitize_local_wire_effort(request, provider, target_model)
 
     dt = 0.0
     # 4. Bypass classifier and audit log for automated background memory/skill reviews

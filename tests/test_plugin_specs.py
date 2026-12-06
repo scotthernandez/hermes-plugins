@@ -83,17 +83,28 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
     def test_drm_01_skips_when_profile_pins_effort(self) -> None:
         (self.home / "config.yaml").write_text("agent:\n  reasoning_effort: low\n", encoding="utf-8")
         self.mod._PROFILE_CONFIG_CACHE.clear()
-        res = self.mod._on_llm_request(
+        self.assertIsNone(
+            self.mod._on_llm_request(
+                {"reasoning_effort": "low", "messages": [{"role": "user", "content": "check git status"}]},
+                provider="custom",
+                session_id="s1",
+                turn_id="t1",
+            )
+        )
+        # Pinned profile with incoming "medium" still skips classification and sanitizes wire effort cleanly
+        sanitized = self.mod._on_llm_request(
             {"reasoning_effort": "medium", "messages": [{"role": "user", "content": "check git status"}]},
             provider="custom",
             session_id="s1",
-            turn_id="t1",
+            turn_id="t2",
         )
-        self.assertIsNone(res)
+        self.assertIsNotNone(sanitized)
+        self.assertEqual(sanitized["request"]["reasoning_effort"], "low")
+        self.assertNotIn("extra_body", sanitized["request"])
 
     def test_drm_02_honors_explicit_wire_effort_except_local_default_medium(self) -> None:
         self.mod._classify_effort = lambda _p: ("low", 5.0)
-        for explicit in ("none", "minimal", "low", "high", "xhigh", "max"):
+        for explicit in ("low", "high", "xhigh", "max"):
             self.assertIsNone(
                 self.mod._on_llm_request(
                     {"reasoning_effort": explicit, "messages": [{"role": "user", "content": "check git status"}]},
@@ -125,9 +136,19 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
             turn_id="t-local",
         )
         self.assertIsNotNone(local_res)
-        self.assertEqual(local_res["request"]["reasoning_effort"], "medium")
+        self.assertEqual(local_res["request"]["reasoning_effort"], "low")
         self.assertEqual(local_res["request"]["extra_body"]["thinking_budget_tokens"], 384)
         self.assertTrue(local_res["request"]["extra_body"]["chat_template_kwargs"]["enable_thinking"])
+
+        local_hi_model = self.mod._on_llm_request(
+            {"model": "hermes-code", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "check git status"}]},
+            provider="custom",
+            model="hermes-code",
+            session_id="s1",
+            turn_id="t-local-hi",
+        )
+        self.assertIsNotNone(local_hi_model)
+        self.assertEqual(local_hi_model["request"]["reasoning_effort"], "high")
 
     def test_drm_03_fast_path_trivial_and_short_prompts(self) -> None:
         called = False
@@ -209,8 +230,17 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
                 session_id="s1",
                 turn_id="t-lauto",
             )
-            self.assertEqual(local_auto["request"]["reasoning_effort"], "medium")
+            self.assertEqual(local_auto["request"]["reasoning_effort"], "low")
             self.assertEqual(local_auto["request"]["extra_body"]["thinking_budget_tokens"], 2048)
+
+            local_auto_brain = self.mod._on_llm_request(
+                {"model": "hermes-brain", "reasoning_effort": "auto", "messages": [{"role": "user", "content": "deep architecture plan"}]},
+                provider="custom",
+                model="hermes-brain",
+                session_id="s1",
+                turn_id="t-lauto-brain",
+            )
+            self.assertEqual(local_auto_brain["request"]["reasoning_effort"], "high")
 
             self.mod.THINKING_WITH_TOOLS = "true"
             local_twt_on = self.mod._on_llm_request(
@@ -565,8 +595,8 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
         self.mod.EFFORT_REMAP = [("qwen4", "medium", "low")]
         request = {"messages": [{"role": "user", "content": "test"}], "reasoning_effort": "auto"}
         result = self.mod._apply_effort(request, "medium", provider="local", model="qwen4-35b")
-        # For local providers, reasoning_effort stays "medium" (KV prefix), but budget reflects remapped effort
-        self.assertEqual(result["request"]["reasoning_effort"], "medium")
+        # For local providers, "auto"/"medium" normalize to wire-safe "low" and budget reflects remapped effort
+        self.assertEqual(result["request"]["reasoning_effort"], "low")
         self.assertEqual(result["request"]["extra_body"]["thinking_budget_tokens"], 384)  # low budget
 
         # Test integration with _apply_effort for non-local provider
@@ -633,6 +663,75 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
         self.assertEqual(self.mod._invalidate_model_cache("qwen4-35b"), 1)
         self.assertNotIn(("s2", "t-x"), self.mod._TURN_EFFORT_CACHE)
         self.assertIn(("s2", "t-y"), self.mod._TURN_EFFORT_CACHE)
+
+    def test_drm_14_sanitizes_local_wire_effort_and_nested_reasoning(self) -> None:
+        """DRM-14: local wire sanitization remaps medium/minimal, strips nested reasoning, and handles enable_thinking=false."""
+        self.mod._classify_effort = lambda _p: ("medium", 2.0)
+
+        # (a) hermes-code + "medium" + nested reasoning dicts -> "high", nested dicts stripped
+        res_code = self.mod._on_llm_request(
+            {
+                "model": "hermes-code",
+                "reasoning_effort": "medium",
+                "reasoning": {"enabled": True, "effort": "medium"},
+                "extra_body": {"reasoning": {"effort": "medium"}},
+                "messages": [{"role": "user", "content": "refactor the admission gate carefully"}],
+            },
+            provider="local",
+            model="hermes-code",
+            session_id="s14",
+            turn_id="t14-a",
+        )
+        self.assertIsNotNone(res_code)
+        self.assertEqual(res_code["request"]["reasoning_effort"], "high")
+        self.assertNotIn("reasoning", res_code["request"])
+        self.assertNotIn("reasoning", res_code["request"]["extra_body"])
+
+        # (b) skipped model (hermes-ops) + enable_thinking=False + "medium" -> reasoning_effort stripped
+        res_ops = self.mod._on_llm_request(
+            {
+                "model": "hermes-ops",
+                "reasoning_effort": "medium",
+                "reasoning": {"enabled": False},
+                "extra_body": {
+                    "reasoning_effort": "medium",
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+                "messages": [{"role": "user", "content": "check prometheus targets"}],
+            },
+            provider="local",
+            model="hermes-ops",
+            session_id="s14",
+            turn_id="t14-b",
+        )
+        self.assertIsNotNone(res_ops)
+        self.assertNotIn("reasoning_effort", res_ops["request"])
+        self.assertNotIn("reasoning", res_ops["request"])
+        self.assertNotIn("reasoning_effort", res_ops["request"]["extra_body"])
+
+        # (c) "minimal" -> "low" on local provider (early-exit path)
+        res_min = self.mod._on_llm_request(
+            {"model": "hermes-brain", "reasoning_effort": "minimal", "messages": [{"role": "user", "content": "check status"}]},
+            provider="custom",
+            model="hermes-brain",
+            session_id="s14",
+            turn_id="t14-c",
+        )
+        self.assertIsNotNone(res_min)
+        self.assertEqual(res_min["request"]["reasoning_effort"], "low")
+
+        # (d) cache override (_record_remap) respected even over _HIGH_REASONING_LOCAL_MODELS default
+        self.mod._record_remap("hermes-code", "medium", "low", manual=True)
+        res_cached = self.mod._apply_effort(
+            {"model": "hermes-code", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "edit file"}]},
+            "medium",
+            provider="local",
+            model="hermes-code",
+        )
+        self.assertEqual(res_cached["request"]["reasoning_effort"], "low")
+
+        # (e) "xhigh" accepted in VALID_EFFORT_LEVELS
+        self.assertIn("xhigh", self.mod.VALID_EFFORT_LEVELS)
 
 
 class ToolCleanGuardSpecTests(unittest.TestCase):

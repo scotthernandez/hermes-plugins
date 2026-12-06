@@ -1,7 +1,7 @@
 ---
 spec_version: 2
 plugin: dynamic-request-modifier
-version: 1.1.0
+version: 1.1.1
 kind: standalone
 entrypoints:
   hooks: []
@@ -152,7 +152,7 @@ expected_behavior:
     verified_by: test_drm_04_classifies_turn1_and_falls_back_to_medium_on_error
   - id: DRM-05
     level: MUST
-    summary: On local/custom providers, preserve KV prefix caching by keeping reasoning_effort stable (normalizing "auto" to "medium") and chat_template_kwargs.enable_thinking=true, modulating only thinking_budget_tokens plus optional auto_disable_thinking_with_tools per DYNAMIC_REQUEST_MODIFIER_THINKING_WITH_TOOLS; on non-local providers, set request["reasoning_effort"] without mutating extra_body.
+    summary: On local/custom providers, preserve KV prefix caching by keeping chat_template_kwargs.enable_thinking=true and modulating only thinking_budget_tokens plus optional auto_disable_thinking_with_tools per DYNAMIC_REQUEST_MODIFIER_THINKING_WITH_TOOLS, while normalizing wire reasoning_effort for Qwen4-35B-A3B compatibility ("auto"/"medium"/"minimal" map via cache/env remap or to "high" for _HIGH_REASONING_LOCAL_MODELS else "low"; "medium" is never emitted to Qwen4); on non-local providers, set request["reasoning_effort"] without mutating extra_body.
     verified_by: test_drm_05_mutates_request_and_injects_local_budgets
   - id: DRM-06
     level: MUST
@@ -184,8 +184,12 @@ expected_behavior:
     verified_by: test_drm_12_ttl_expiration_with_manual_exempt
   - id: DRM-13
     level: MUST
-    summary: Provide CLI commands for manual cache inspection and control: `hermes drm inspect` (show cache with reasoning_level), `hermes drm reset` (clear all mappings), `hermes drm add <model> <from> <to>` (force manual override exempt from TTL).
+    summary: 'Provide CLI commands for manual cache inspection and control: `hermes drm inspect` (show cache with reasoning_level), `hermes drm reset` (clear all mappings), `hermes drm add <model> <from> <to>` (force manual override exempt from TTL).'
     verified_by: test_drm_13_cli_inspect_reset_add
+  - id: DRM-14
+    level: MUST
+    summary: 'Sanitize local wire reasoning_effort for Qwen4-35B-A3B compatibility: strip nested reasoning dicts, drop reasoning_effort when enable_thinking=false, and normalize "auto"/"medium"/"minimal" via cache/env remap or to "high" for _HIGH_REASONING_LOCAL_MODELS else "low" (never emitting "medium"), on every early-return gate and in _apply_effort.'
+    verified_by: test_drm_14_sanitizes_local_wire_effort_and_nested_reasoning
 undefined_behavior:
   - id: DRM-U01
     area: Explicit /reasoning medium on local providers
@@ -270,7 +274,7 @@ undefined_behavior:
 - **DRM-02 (Wire gate):** Explicit wire `reasoning_effort` or `extra_body.reasoning_effort` overrides MUST be honored; on local/custom providers, `"medium"` is treated as Hermes `CustomProfile`'s unset default and remains overridable.
 - **DRM-03 (Fast path):** Trivial prompts in `FAST_NONE_PROMPTS` (ignoring trailing `!.?,`) or `< 8` characters MUST resolve to `none` in `0ms` without calling the classifier.
 - **DRM-04 (Classifier + fallback):** Other Turn-1 prompts MUST query `ctx.llm.complete` (or `MODIFIER_ENDPOINT`) and fall back cleanly to `medium` on failure/timeout.
-- **DRM-05 (KV-safe wire mutation):** On local/custom providers, middleware MUST keep `reasoning_effort` invariant (normalizing `"auto"` to `"medium"`) and `chat_template_kwargs.enable_thinking=true`, modulating only `extra_body.thinking_budget_tokens` and optional `auto_disable_thinking_with_tools`; non-local providers MUST receive `request["reasoning_effort"]` without `extra_body` mutation.
+- **DRM-05 (KV-safe wire mutation):** On local/custom providers, middleware MUST keep `chat_template_kwargs.enable_thinking=true` and modulate only `extra_body.thinking_budget_tokens` and optional `auto_disable_thinking_with_tools`, while normalizing wire `reasoning_effort` for Qwen4-35B-A3B compatibility: `"auto"`/`"medium"`/`"minimal"` map via the persisted cache/env remap or to `"high"` for `_HIGH_REASONING_LOCAL_MODELS` (`hermes-brain`, `hermes-code`, `hermes-research`, `hermes-reasoner`) else `"low"` — `"medium"` is never emitted to Qwen4; non-local providers MUST receive `request["reasoning_effort"]` without `extra_body` mutation.
 - **DRM-06 / DRM-07 (Tool-loop phase awareness):** Subsequent calls sharing `(session_id, turn_id)` MUST skip the classifier, apply `CLEAN_FOLLOWUP_MODE` on clean tool outputs, and hold/escalate effort on trailing tool errors (matching non-zero JSON `"exit_code"` while ignoring `"exit_code": 0` and benign `"error": null/false/""` JSON fields).
 - **DRM-08 (Per-profile audit & CLI):** Audit JSONL MUST resolve `$HERMES_HOME` dynamically, and `/triage` / `/triage test <prompt>` MUST report stats and live classifications.
 - **DRM-09 (Target-model, no-think & bg-review gates):** Skipped models (`SKIP_MODELS` / `MODIFIER_MODEL`) and requests with `enable_thinking: false` MUST return `None`; `bg-review` threads/prompts MUST skip classifier/audit (applying `low` budget on local providers, returning `None` on non-local).
@@ -278,6 +282,7 @@ undefined_behavior:
 - **DRM-11 (Model identity invalidation):** When `response["model"]` differs from the cached model for an effort remapping entry, the plugin MUST invalidate and purge cache entries for the old model to prevent stale mappings after model switches (e.g., Qwen4 → Swift).
 - **DRM-12 (TTL expiration):** Effort remapping cache entries MUST expire after `DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_TTL` seconds (default `3600`); manual overrides added via `hermes drm add` are exempt from TTL; expired entries MUST be removed on cache load with audit logging.
 - **DRM-13 (CLI control):** Plugin MUST provide CLI commands for manual cache inspection and control: `hermes drm inspect` (show all mappings with reasoning_level), `hermes drm reset` (clear all mappings), `hermes drm add <model> <from_level> <to_level>` (force manual override, exempt from TTL).
+- **DRM-14 (Local wire effort sanitization):** On local/custom providers, middleware MUST sanitize wire `reasoning_effort` for Qwen4-35B-A3B compatibility on every early-return gate (pinned profile, skipped model, non-default wire/extra_body effort, `enable_thinking: false`, empty user prompt) and inside `_apply_effort`: strip nested `reasoning` dicts, drop `reasoning_effort` entirely when thinking is explicitly disabled, and normalize `"auto"`/`"medium"`/`"minimal"` via the persisted cache/env remap or to `"high"` for `_HIGH_REASONING_LOCAL_MODELS` else `"low"` — never emitting `"medium"` to Qwen4.
 
 ## CLI Commands
 
