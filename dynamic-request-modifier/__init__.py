@@ -44,6 +44,18 @@ for _entry in EFFORT_REMAP_RAW.split(","):
     if _pattern and _from and _to:
         EFFORT_REMAP.append((_pattern, _from, _to))
 
+# DRM-12/DRM-13: persistent effort remapping cache with TTL expiration and manual overrides.
+# Entries are stored as JSON at $HERMES_HOME/cache/effort_remap.json (or EFFORT_CACHE_PATH).
+# Auto-detected entries expire after EFFORT_CACHE_TTL seconds; manual entries (added via
+# `hermes drm add`) are exempt from TTL until `hermes drm reset` clears them.
+EFFORT_CACHE_TTL_RAW = os.environ.get("DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_TTL", "3600").strip()
+try:
+    EFFORT_CACHE_TTL = int(EFFORT_CACHE_TTL_RAW)
+except ValueError:
+    EFFORT_CACHE_TTL = 3600
+EFFORT_CACHE_PATH_RAW = os.environ.get("DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_PATH", "").strip()
+VALID_EFFORT_LEVELS = ("none", "low", "medium", "high")
+
 AUX_TASK = "dynamic_request_modifier"
 PLUGIN_DIR = Path(__file__).parent
 FEW_SHOT_FILE = PLUGIN_DIR / "triage_few_shot.json"
@@ -197,6 +209,161 @@ def _remap_effort_for_model(model: str, effort: str) -> str:
     for pattern, from_level, to_level in EFFORT_REMAP:
         if effort == from_level and (pattern in raw or pattern in norm):
             return to_level
+    return effort
+
+
+# ---------------------------------------------------------------------------
+# Persistent effort remapping cache (DRM-12 TTL expiration, DRM-13 CLI control)
+# ---------------------------------------------------------------------------
+# The cache maps a normalized model name to an entry:
+#   {
+#     "mappings": {from_effort: to_effort, ...},
+#     "manual": bool,            # True when added via `hermes drm add` (TTL-exempt)
+#     "reasoning_level": str,    # original effort level that triggered the remap
+#     "created_at": float        # unix timestamp (seconds)
+#   }
+# Auto-detected entries (manual=False) expire after EFFORT_CACHE_TTL seconds on load;
+# manual entries persist until `hermes drm reset`.
+
+
+def _get_remap_cache_file() -> Path:
+    """Return the path to the persistent effort remapping cache JSON (DRM-12/DRM-13)."""
+    if EFFORT_CACHE_PATH_RAW:
+        return Path(EFFORT_CACHE_PATH_RAW)
+    return Path(get_hermes_home()) / "cache" / "effort_remap.json"
+
+
+def _load_remap_cache() -> Dict[str, Any]:
+    """Load the effort remapping cache, expiring stale auto entries (DRM-12).
+
+    Returns the cache dict keyed by normalized model name. Non-manual entries older
+    than ``EFFORT_CACHE_TTL`` seconds are dropped and an audit event is logged. Manual
+    entries are never expired by TTL. A missing or corrupt file yields an empty cache.
+    """
+    cache_file = _get_remap_cache_file()
+    if not cache_file.exists():
+        return {}
+    try:
+        with open(cache_file, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.debug("Failed to read effort remapping cache %s: %s", cache_file, exc)
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+
+    now = time.time()
+    expired: List[str] = []
+    cleaned: Dict[str, Any] = {}
+    for model, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("manual"):
+            cleaned[model] = entry
+            continue
+        created_at = entry.get("created_at")
+        if not isinstance(created_at, (int, float)):
+            # Missing/invalid timestamp: treat as auto entry and expire it.
+            expired.append(model)
+            continue
+        if (now - created_at) > EFFORT_CACHE_TTL:
+            expired.append(model)
+            continue
+        cleaned[model] = entry
+
+    if expired:
+        _log_audit_event("effort_remap_ttl_expiry", expired=sorted(expired), count=len(expired))
+        logger.info(
+            "dynamic_request_modifier: expired %d effort remapping cache entries (TTL %ds)",
+            len(expired),
+            EFFORT_CACHE_TTL,
+        )
+        # Persist the cleaned cache so expired entries do not reappear on next load.
+        _save_remap_cache(cleaned)
+    return cleaned
+
+
+def _save_remap_cache(cache: Dict[str, Any]) -> None:
+    """Atomically write the effort remapping cache to disk (DRM-12/DRM-13)."""
+    cache_file = _get_remap_cache_file()
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_file = cache_file.with_suffix(".json.tmp")
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2, sort_keys=True)
+        tmp_file.replace(cache_file)
+    except OSError as exc:
+        logger.debug("Failed to write effort remapping cache %s: %s", cache_file, exc)
+
+
+def _record_remap(
+    model: str,
+    from_level: str,
+    to_level: str,
+    reasoning_level: str = "",
+    manual: bool = False,
+) -> Dict[str, Any]:
+    """Record (or update) an effort remapping entry in the persistent cache (DRM-12/DRM-13).
+
+    ``model`` is normalized via :func:`_normalize_model_name`. Manual entries are marked
+    ``manual=True`` and are exempt from TTL expiration. Returns the updated entry.
+    """
+    norm = _normalize_model_name(model)
+    from_level = (from_level or "").strip().lower()
+    to_level = (to_level or "").strip().lower()
+    reasoning_level = (reasoning_level or from_level).strip().lower()
+    with _STATE_LOCK:
+        cache = _load_remap_cache()
+        entry = cache.get(norm)
+        if not isinstance(entry, dict):
+            entry = {"mappings": {}, "manual": False, "reasoning_level": reasoning_level, "created_at": time.time()}
+        mappings = entry.get("mappings")
+        if not isinstance(mappings, dict):
+            mappings = {}
+        mappings[from_level] = to_level
+        entry["mappings"] = mappings
+        # A manual override always wins; auto detection never downgrades a manual entry.
+        if manual:
+            entry["manual"] = True
+        entry["reasoning_level"] = reasoning_level
+        entry["created_at"] = time.time()
+        cache[norm] = entry
+        _save_remap_cache(cache)
+        return entry
+
+
+def _clear_remap_cache() -> int:
+    """Remove every effort remapping cache entry (auto and manual); return the count (DRM-13)."""
+    with _STATE_LOCK:
+        cache = _load_remap_cache()
+        count = len(cache)
+        if count:
+            _save_remap_cache({})
+            _log_audit_event("effort_remap_reset", removed=count)
+        return count
+
+
+def _apply_remap_cache(model: str, effort: str) -> str:
+    """Apply a persisted effort remapping for ``model`` if one is cached (DRM-12/DRM-13).
+
+    Manual overrides take precedence over auto-detected entries. Returns the (possibly
+    remapped) effort level. Never raises: a missing cache or entry is a no-op.
+    """
+    if not model or not effort:
+        return effort
+    norm = _normalize_model_name(model)
+    if not norm:
+        return effort
+    cache = _load_remap_cache()
+    entry = cache.get(norm)
+    if not isinstance(entry, dict):
+        return effort
+    mappings = entry.get("mappings")
+    if not isinstance(mappings, dict):
+        return effort
+    remapped = mappings.get(effort)
+    if isinstance(remapped, str) and remapped:
+        return remapped
     return effort
 
 
@@ -408,8 +575,12 @@ def _last_tool_had_error(messages: List[Dict[str, Any]]) -> bool:
 
 def _apply_effort(request: Dict[str, Any], effort: str, provider: str = "", model: str = "") -> Dict[str, Any]:
     """Set reasoning controls: preserve KV prefix on local/llama-server via thinking_budget_tokens only."""
-    # Apply model-specific effort remapping (e.g., qwen4:medium=low)
-    effort = _remap_effort_for_model(model, effort)
+    # Apply persisted effort remapping cache (manual overrides + auto-detected entries, DRM-12/DRM-13).
+    # The cache takes precedence; static EFFORT_REMAP env rules are a fallback when nothing is cached.
+    remapped = _apply_remap_cache(model, effort)
+    if remapped == effort:
+        remapped = _remap_effort_for_model(model, effort)
+    effort = remapped
     if (provider or "").lower() in _LOCAL_EXTRA_BODY_PROVIDERS:
         # Keep system-prompt template tokens invariant across Turn 1 and follow-ups so KV prefix reuse stays ~99%.
         if str(request.get("reasoning_effort") or "").strip().lower() == "auto":

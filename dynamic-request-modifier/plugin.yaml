@@ -1,6 +1,6 @@
 manifest_version: 2
 name: dynamic-request-modifier
-version: 1.0.0
+version: 1.1.0
 kind: standalone
 description: "Dynamic LLM request parameter modifier (reasoning effort, per-request thinking budgets) via an auxiliary classifier model."
 author: "Scott Hernandez"
@@ -13,5 +13,7 @@ optional_env:
   - DYNAMIC_REQUEST_MODIFIER_THINKING_WITH_TOOLS
   - DYNAMIC_REQUEST_MODIFIER_SKIP_MODELS
   - DYNAMIC_REQUEST_MODIFIER_EFFORT_REMAP
+  - DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_TTL
+  - DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_PATH
 provides_tools: []
 provides_hooks: []
