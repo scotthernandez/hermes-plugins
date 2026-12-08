@@ -5,6 +5,7 @@ Custom plugins for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 ## Plugins
 
 - **`tool-clean-guard/`** — `pre_tool_call` / `post_tool_call` hygiene: strips leaked LLM XML/ChatML delimiters (`</content>`, `</parameter>`, `</tool_call>`, `<|im_end|>`) and SSH/LXC MOTD banners, validates multi-format syntax (Python AST, JSON, YAML, systemd units, `.env`) before `write_file`, and logs events to `$HERMES_HOME/logs/tool_clean_guard_events.jsonl` (`/tool-clean-guard` command).
+- **`loop-guard/`** — Zero-I/O `pre_tool_call` guard that hashes `(tool_name, args)` per `session_id` in memory (no workspace scanning) and blocks on the 3rd consecutive identical call or 4th identical call in a 30-call window, logging blocks to `$HERMES_HOME/logs/loop_guard_events.jsonl` (`/loop-guard` command).
 - **`dynamic-request-modifier/`** — `llm_request` middleware that classifies reasoning effort (`none`/`low`/`medium`/`high`) via Hermes's auxiliary model (`auxiliary.dynamic_request_modifier`) when `reasoning_effort` is unset or `auto`, injects per-request `thinking_budget_tokens` + `chat_template_kwargs.enable_thinking` for local/llama-server providers, and steps down effort on clean tool-loop follow-ups while keeping/escalating effort after tool errors (`/triage` command). Since v1.1.0 it also persists an effort remapping cache with TTL expiration, invalidates cached remappings when the active model identity changes, and ships an `inspect`/`reset`/`add` CLI (see [SPEC.md](dynamic-request-modifier/SPEC.md)).
 
 ### Configuration (`dynamic-request-modifier`)
@@ -44,5 +45,6 @@ Copy or symlink a plugin directory into `~/.hermes/plugins/` (or a profile's `pl
 ```bash
 git clone https://github.com/scotthernandez/hermes-plugins.git
 ln -sfn /path/to/hermes-plugins/tool-clean-guard ~/.hermes/plugins/tool-clean-guard
+ln -sfn /path/to/hermes-plugins/loop-guard ~/.hermes/plugins/loop-guard
 ln -sfn /path/to/hermes-plugins/dynamic-request-modifier ~/.hermes/plugins/dynamic-request-modifier
 ```
