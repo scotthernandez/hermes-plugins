@@ -1,6 +1,6 @@
 manifest_version: 2
 name: dynamic-request-modifier
-version: 1.1.1
+version: 1.2.0
 kind: standalone
 description: "Dynamic LLM request parameter modifier (reasoning effort, per-request thinking budgets) via an auxiliary classifier model."
 author: "Scott Hernandez"
@@ -15,5 +15,55 @@ optional_env:
   - DYNAMIC_REQUEST_MODIFIER_EFFORT_REMAP
   - DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_TTL
   - DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_PATH
+  - DYNAMIC_REQUEST_MODIFIER_CLASSIFIER_MODE
+  - DYNAMIC_REQUEST_MODIFIER_DEFAULT_TURN1_EFFORT
+  - DYNAMIC_REQUEST_MODIFIER_EMBEDDING_ENDPOINT
+  - DYNAMIC_REQUEST_MODIFIER_EMBEDDING_MODEL
 provides_tools: []
 provides_hooks: []
+# DRM-15: per-profile settings surfaced in Hermes Desktop/TUI Plugins UI.
+# Stored at plugins.entries.dynamic-request-modifier.settings in each
+# profile's $HERMES_HOME/config.yaml; hot-reloaded on the next LLM call.
+config_schema:
+  temperature:
+    type: float
+    description: "Sampling temperature for this profile's LLM calls."
+  top_p:
+    type: float
+    description: "Nucleus sampling top_p."
+  top_k:
+    type: int
+    description: "Top-k sampling (injected via extra_body on local providers)."
+  min_p:
+    type: float
+    description: "Minimum-probability sampling cutoff (extra_body)."
+  presence_penalty:
+    type: float
+    description: "Presence penalty applied to the request."
+  frequency_penalty:
+    type: float
+    description: "Frequency penalty applied to the request."
+  max_tokens:
+    type: int
+    description: "Max output tokens for this profile's calls."
+  classifier_mode:
+    type: str
+    description: "Turn-1 classifier mode: heuristic (0ms) | embedding (~10ms) | llm."
+  default_turn1_effort:
+    type: str
+    description: "Effort used when classifier_mode is heuristic (low|medium|high)."
+  x_priority:
+    type: str
+    description: "llama-gate priority hint: interactive (default) | background."
+  x_queue_timeout:
+    type: float
+    description: "llama-gate queue timeout in seconds (extra_body hint)."
+  cache_prompt:
+    type: bool
+    description: "Prompt-cache hint for llama-gate (extra_body cache_prompt)."
+  image_input_mode:
+    type: str
+    description: "Image input handling: native | proxy."
+  channels:
+    type: dict
+    description: "Per-channel overrides deep-merged over base settings (e.g. channels.cron)."

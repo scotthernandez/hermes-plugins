@@ -1,7 +1,7 @@
 ---
-spec_version: 2
+spec_version: 1
 plugin: dynamic-request-modifier
-version: 1.1.1
+version: 1.2.0
 kind: standalone
 entrypoints:
   hooks: []
@@ -32,7 +32,17 @@ config:
     - path: agent.reasoning_effort
       required: false
       default: ""
-      description: Must be unset ("", null, or "auto"). Any static value disables dynamic classification for the active profile.
+      description: Profile-pinned reasoning effort. When unset (""/null/"auto") dynamic classification runs; a pinned level takes the DRM-16 Stage 2 bypass (no classifier, no audit JSONL).
+    - path: plugins.entries.dynamic-request-modifier.settings
+      required: false
+      default: {}
+      description: >-
+        Per-profile plugin settings (DRM-15/DRM-17/DRM-18). Recognized keys: temperature, top_p,
+        presence_penalty, frequency_penalty, max_tokens (top-level wire params); top_k, min_p,
+        repeat_penalty (extra_body); x_priority, x_queue_timeout, cache_prompt (llama-gate
+        engine hints, emitted for local providers only); classifier_mode (heuristic|embedding|llm)
+        and default_turn1_effort (low|medium|high) for the Turn-1 classifier (DRM-18).
+        Background-review threads/prompts force x_priority="background".
   env_vars:
     - name: DYNAMIC_REQUEST_MODIFIER_ENDPOINT
       required: false
@@ -82,11 +92,43 @@ config:
       read_at: import
       default: ""
       description: Custom path for effort remapping cache file. Default is `$HERMES_HOME/cache/effort_remap.json`. If empty, uses default path.
+    - name: DYNAMIC_REQUEST_MODIFIER_CLASSIFIER_MODE
+      required: false
+      read_at: runtime
+      default: ""
+      allowed_values:
+        - heuristic
+        - embedding
+        - llm
+      description: Env override for the Turn-1 classifier mode (settings key `classifier_mode` wins when set). Unknown values fall back to `llm` with a warning.
+    - name: DYNAMIC_REQUEST_MODIFIER_DEFAULT_TURN1_EFFORT
+      required: false
+      read_at: runtime
+      default: ""
+      allowed_values:
+        - low
+        - medium
+        - high
+      description: Env override for the heuristic-mode default effort (settings key `default_turn1_effort` wins when set). Unknown values fall back to `medium` with a warning.
+    - name: DYNAMIC_REQUEST_MODIFIER_EMBEDDING_ENDPOINT
+      required: false
+      read_at: runtime
+      default: "http://192.168.1.105:1236/embeddings"
+      description: OpenAI-compatible /embeddings URL used by classifier_mode=embedding (nomic-embed-text-v1.5, CPU). Unreachable/error/>500ms degrades to heuristic immediately.
+    - name: DYNAMIC_REQUEST_MODIFIER_EMBEDDING_MODEL
+      required: false
+      read_at: runtime
+      default: "nomic-embed-text-v1.5"
+      description: Model name sent in the embedding-mode request payload.
   files:
     - path: triage_few_shot.json
       mode: read
       scope: plugin_dir
       description: JSON list of {prompt, effort} exemplars; first 12 entries are prepended to the classifier user prompt.
+    - path: triage_centroids.json
+      mode: read
+      scope: plugin_dir
+      description: Per-effort centroid embeddings for classifier_mode=embedding k-NN; memory-cached by mtime_ns and regenerated when triage_few_shot.json changes.
     - path: logs/dynamic_request_modifier_audit.jsonl
       mode: append
       scope: hermes_home
@@ -190,6 +232,22 @@ expected_behavior:
     level: MUST
     summary: 'Sanitize local wire reasoning_effort for Qwen4-35B-A3B compatibility: strip nested reasoning dicts, drop reasoning_effort when enable_thinking=false, and normalize "auto"/"medium"/"minimal" via cache/env remap or to "high" for _HIGH_REASONING_LOCAL_MODELS else "low" (never emitting "medium"), on every early-return gate and in _apply_effort.'
     verified_by: test_drm_14_sanitizes_local_wire_effort_and_nested_reasoning
+  - id: DRM-15
+    level: MUST
+    summary: 'Profile & channel settings (design §4.1/§4.3): _load_profile_config() reads plugins.entries.dynamic-request-modifier.settings from $HERMES_HOME/config.yaml, mtime_ns-cached under _STATE_LOCK (edits apply on the next LLM call, no gateway restart); channels.<name> overrides deep-merge over base settings with the channel resolved from context platform (cron platform or cron session/task pattern -> "cron"); Stage 1 sampling/max_tokens/extra_body overrides apply on all non-skipped local calls including pinned-effort profiles; missing/malformed settings degrade to empty dict without raising.'
+    verified_by: test_drm_15_profile_channel_settings
+  - id: DRM-16
+    level: MUST
+    summary: 'Stage 2 pinned-effort bypass (design §4.2): explicit wire overrides win first; a pinned profile effort then skips the triage classifier and audit JSONL entirely — none/off sets chat_template_kwargs.enable_thinking=false and strips reasoning_effort (Qwen4 thinking-disable path); minimal/low/medium/high run the DRM-14 sanitizer then inject thinking_budget_tokens 384/384/1024/2048 with enable_thinking=true (minimal maps to 384); unknown levels degrade to sanitize-only; unpinned requests keep the unchanged wrapper-strip/classifier/LRU flow.'
+    verified_by: test_drm_16_pinned_stage2_bypass
+  - id: DRM-17
+    level: MUST
+    summary: 'Stage 1 parameter injection + llama-gate engine hints (design §4.3/§6): sampling params present in plugins.entries.dynamic-request-modifier.settings are injected — top-level temperature/top_p/presence_penalty/frequency_penalty/max_tokens for all providers, extra_body top_k/min_p/repeat_penalty for all providers; gate hints x_priority/x_queue_timeout/cache_prompt are emitted ONLY for local providers (_LOCAL_EXTRA_BODY_PROVIDERS) and never for remote/cloud providers; background-review threads/prompts force extra_body.x_priority="background" (local only, applied last so it wins over settings); absent settings keys are silently skipped; SKIP_MODELS keeps its env-overridable default.'
+    verified_by: test_drm_17_stage1_injection
+  - id: DRM-18
+    level: MUST
+    summary: 'Pluggable Turn-1 classifier (design §4.3/§4.4): classifier_mode (heuristic|embedding|llm) and default_turn1_effort come from profile settings with env overrides; heuristic keeps fast_path/bg_review tiers plus a short-command regex tier (single-clause <120-char read/status/git asks -> low) else default_turn1_effort; embedding truncates to 800 chars, POSTs the :1236 embeddings endpoint, and picks the nearest triage_centroids.json centroid (memory-cached by mtime_ns); any :1236 unreachable/error/>500ms timeout degrades immediately to heuristic without blocking the turn; llm keeps the unchanged :1237 path; audit JSONL records source in {heuristic, embedding_knn, classifier_endpoint} and turn1 log lines carry classifier_mode.'
+    verified_by: test_drm_18_classifier_modes
 undefined_behavior:
   - id: DRM-U01
     area: Explicit /reasoning medium on local providers
@@ -256,7 +314,8 @@ undefined_behavior:
 - **Hermes profile keys:**
   - `plugins.enabled`: must contain `dynamic-request-modifier`.
   - `plugins.entries.dynamic-request-modifier.llm.allow_task_override: true`: inherits `auxiliary.triage_specifier` for the registered `dynamic_request_modifier` auxiliary task.
-  - `agent.reasoning_effort`: must be unset (`""`, `null`, or `"auto"`). Any static effort value disables dynamic routing for that profile.
+  - `agent.reasoning_effort`: when unset (`""`, `null`, or `"auto"`) dynamic classification runs; a pinned level takes the DRM-16 Stage 2 bypass (no classifier, no audit JSONL).
+  - `plugins.entries.dynamic-request-modifier.settings` (default `{}`): per-profile Stage 1 injection settings (DRM-15/DRM-17) plus Turn-1 classifier settings (DRM-18). Recognized keys: `temperature`, `top_p`, `presence_penalty`, `frequency_penalty`, `max_tokens` (top-level wire params, all providers); `top_k`, `min_p`, `repeat_penalty` (`extra_body`, all providers); `x_priority`, `x_queue_timeout`, `cache_prompt` (llama-gate engine hints — local providers only); `classifier_mode` (`heuristic` | `embedding` | `llm`) and `default_turn1_effort` (`low` | `medium` | `high`). Background-review threads/prompts force `extra_body.x_priority = "background"`.
 - **Environment variables (read at import time):**
   - `DYNAMIC_REQUEST_MODIFIER_ENDPOINT` (default `""`): direct OpenAI-compatible `/v1/chat/completions` URL bypassing `ctx.llm`.
   - `DYNAMIC_REQUEST_MODIFIER_MODEL` (default `""`): optional `model` field when using `DYNAMIC_REQUEST_MODIFIER_ENDPOINT` (also skipped if targeted directly).
@@ -266,6 +325,10 @@ undefined_behavior:
   - `DYNAMIC_REQUEST_MODIFIER_EFFORT_REMAP` (default `""`): comma-separated model-specific effort remapping rules in format `pattern:from_level=to_level` (e.g., `qwen4:medium=low`). Applied after classification to map unsupported effort levels to valid ones for specific models. Pattern matches as substring against raw or normalized model name.
   - `DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_TTL` (default `"3600"`): TTL in seconds for effort remapping cache entries. Entries older than this are expired on load. Manual overrides (added via CLI) are exempt from TTL expiration.
   - `DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_PATH` (default `""`): custom path for effort remapping cache file. Default is `$HERMES_HOME/cache/effort_remap.json`. If empty, uses default path.
+  - `DYNAMIC_REQUEST_MODIFIER_CLASSIFIER_MODE` (default `""`): env override for the Turn-1 classifier mode; profile settings `classifier_mode` wins when set. `heuristic` (0ms) | `embedding` (~10ms) | `llm` (unchanged :1237 path). Unknown values fall back to `llm` with a warning.
+  - `DYNAMIC_REQUEST_MODIFIER_DEFAULT_TURN1_EFFORT` (default `""`): env override for the heuristic-mode default effort; profile settings `default_turn1_effort` wins when set. `low` | `medium` | `high`; unknown values fall back to `medium` with a warning.
+  - `DYNAMIC_REQUEST_MODIFIER_EMBEDDING_ENDPOINT` (default `"http://192.168.1.105:1236/embeddings"`): OpenAI-compatible /embeddings URL for `classifier_mode=embedding` (nomic-embed-text-v1.5, CPU `-ngl 0`). Unreachable/error/>500ms timeout degrades immediately to heuristic.
+  - `DYNAMIC_REQUEST_MODIFIER_EMBEDDING_MODEL` (default `"nomic-embed-text-v1.5"`): model name sent in the embedding-mode request payload.
 - **Files & hardcoded defaults:** reads up to `12` exemplars from `triage_few_shot.json`; truncates classifier prompts to `800` chars (`600` head + `200` tail); writes `$HERMES_HOME/logs/dynamic_request_modifier_audit.jsonl`; maps efforts to `{none: 0, low: 384, medium: 1024, high: 2048}` tokens with a `1.8s` classifier timeout and `256`-entry LRU turn cache guarded by `_STATE_LOCK`.
 
 ## Expected Behavior
@@ -283,6 +346,10 @@ undefined_behavior:
 - **DRM-12 (TTL expiration):** Effort remapping cache entries MUST expire after `DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_TTL` seconds (default `3600`); manual overrides added via `hermes drm add` are exempt from TTL; expired entries MUST be removed on cache load with audit logging.
 - **DRM-13 (CLI control):** Plugin MUST provide CLI commands for manual cache inspection and control: `hermes drm inspect` (show all mappings with reasoning_level), `hermes drm reset` (clear all mappings), `hermes drm add <model> <from_level> <to_level>` (force manual override, exempt from TTL).
 - **DRM-14 (Local wire effort sanitization):** On local/custom providers, middleware MUST sanitize wire `reasoning_effort` for Qwen4-35B-A3B compatibility on every early-return gate (pinned profile, skipped model, non-default wire/extra_body effort, `enable_thinking: false`, empty user prompt) and inside `_apply_effort`: strip nested `reasoning` dicts, drop `reasoning_effort` entirely when thinking is explicitly disabled, and normalize `"auto"`/`"medium"`/`"minimal"` via the persisted cache/env remap or to `"high"` for `_HIGH_REASONING_LOCAL_MODELS` else `"low"` — never emitting `"medium"` to Qwen4.
+- **DRM-15 (Profile & channel settings):** `_load_profile_config()` MUST read `plugins.entries.dynamic-request-modifier.settings` from `$HERMES_HOME/config.yaml` and cache it by `mtime_ns` under `_STATE_LOCK` so config edits apply on the next LLM call without a gateway restart; `channels.<name>` overrides MUST deep-merge over base settings with the channel resolved from the request context (`platform == "cron"` or a cron `session_id`/`task_id` pattern → `cron`, else the lowercased platform); Stage 1 sampling/`max_tokens`/`extra_body` overrides MUST apply on all non-skipped local calls including pinned-effort profiles; missing, malformed, or wrong-typed settings MUST degrade to an empty dict without raising.
+- **DRM-16 (Stage 2 pinned-effort bypass):** Gate order is strict — (1) an explicit non-default wire `reasoning_effort`/`extra_body.reasoning_effort` or `enable_thinking: false` wins and is sanitize-only; (2) skipped models are sanitize-only; (3) a pinned `agent.reasoning_effort` takes the Stage 2 bypass with NO triage classifier call and NO audit JSONL write: `none`/`off` sets `chat_template_kwargs.enable_thinking = false` and strips `reasoning_effort` (Qwen4 thinking-disable path), `minimal`/`low`/`medium`/`high` run the DRM-14 sanitizer then inject `thinking_budget_tokens` of exactly 384/384/1024/2048 with `enable_thinking: true` (`minimal`→384 per design §4.2; the repo spec lists no override), and unknown levels degrade to sanitize-only; (4) unpinned requests keep the unchanged wrapper-strip → 800-char bound → classifier → LRU step-down flow. `SKIP_MODELS` keeps its env-overridable default (not shrunk by this card).
+- **DRM-17 (Stage 1 injection + llama-gate hints):** Sampling params present in `plugins.entries.dynamic-request-modifier.settings` MUST be injected — top-level `temperature`/`top_p`/`presence_penalty`/`frequency_penalty`/`max_tokens` for all providers, `extra_body` `top_k`/`min_p`/`repeat_penalty` for all providers. Gate hints `x_priority`/`x_queue_timeout`/`cache_prompt` MUST be emitted ONLY for local providers (`_LOCAL_EXTRA_BODY_PROVIDERS`) and never for remote/cloud providers (llama-gate v0.2.1 consumes them upstream; the plugin only propagates). Background-review threads/prompts MUST force `extra_body.x_priority = "background"` (local only, applied last so it wins over any settings value). Absent settings keys are silently skipped; `SKIP_MODELS` keeps its env-overridable default.
+- **DRM-18 (Pluggable Turn-1 classifier):** `classifier_mode` (`heuristic` | `embedding` | `llm`) and `default_turn1_effort` MUST be read from profile settings with env overrides (`DYNAMIC_REQUEST_MODIFIER_CLASSIFIER_MODE` / `DYNAMIC_REQUEST_MODIFIER_DEFAULT_TURN1_EFFORT`); unknown modes fall back to `llm` with a warning. `heuristic` MUST keep the fast_path (`none`) and bg_review (`low`) tiers, add a short-command regex tier (single-clause <120-char read/status/git asks → `low`), and otherwise use `default_turn1_effort` at 0ms. `embedding` MUST truncate the Turn-1 prompt to 800 chars, POST `DYNAMIC_REQUEST_MODIFIER_EMBEDDING_ENDPOINT` (default `http://192.168.1.105:1236/embeddings`, nomic-embed-text-v1.5), and select the nearest `triage_centroids.json` centroid (memory-cached by `mtime_ns`, refreshed when `triage_few_shot.json` changes); any unreachable/error/>500ms timeout MUST degrade immediately to `heuristic` without blocking the turn. `llm` MUST keep the unchanged `:1237` classifier path. Audit JSONL entries MUST record `source` ∈ {`heuristic`, `embedding_knn`, `classifier_endpoint`} and turn1 log lines MUST carry `classifier_mode`.
 
 ## CLI Commands
 
