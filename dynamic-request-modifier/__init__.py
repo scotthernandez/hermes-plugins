@@ -60,6 +60,22 @@ AUX_TASK = "dynamic_request_modifier"
 PLUGIN_DIR = Path(__file__).parent
 FEW_SHOT_FILE = PLUGIN_DIR / "triage_few_shot.json"
 
+# DRM-18: Pluggable Turn-1 classifier modes (design §4.3/§4.4).
+# classifier_mode ("heuristic" | "embedding" | "llm") and default_turn1_effort are
+# read from plugins.entries.dynamic-request-modifier.settings (profile config.yaml),
+# falling back to env vars, then to the legacy defaults ("llm" / "medium").
+# An unknown classifier_mode degrades to "llm" with a warning (never blocks the turn).
+VALID_CLASSIFIER_MODES = ("heuristic", "embedding", "llm")
+DEFAULT_CLASSIFIER_MODE = "llm"
+DEFAULT_TURN1_EFFORT_FALLBACK = "medium"
+EMBEDDING_ENDPOINT = os.environ.get(
+    "DYNAMIC_REQUEST_MODIFIER_EMBEDDING_ENDPOINT",
+    "http://192.168.1.105:1236/embeddings",
+).strip()
+EMBEDDING_MODEL = os.environ.get("DYNAMIC_REQUEST_MODIFIER_EMBEDDING_MODEL", "nomic-embed-text-v1.5").strip()
+EMBEDDING_TIMEOUT_S = 0.5
+CENTROIDS_FILE = PLUGIN_DIR / "triage_centroids.json"
+
 MAX_CLASSIFIER_PROMPT_CHARS = 800
 _CLASSIFIER_HEAD_CHARS = 600
 _CLASSIFIER_TAIL_CHARS = 200
@@ -672,6 +688,231 @@ def _classify_effort(prompt: str) -> tuple[str, float]:
         return _parse_effort(res["choices"][0]["message"]["content"]), dt
 
 
+# DRM-18: Heuristic classifier (0ms) — regex tier for short read/status/git commands.
+_SHORT_COMMAND_RE = re.compile(
+    r"^(?:read|cat|show|view|open|check|get|list|ls|dir|status|state|health|"
+    r"git|diff|log|tail|head|print|display|what|where|when|how|is|are|was|were|"
+    r"does|do|did|can|could|should|would|will)\b",
+    re.IGNORECASE,
+)
+_MULTI_CLAUSE_RE = re.compile(r"[,;]|(?:\band\b|\bor\b|\bthen\b|\bafter\b|\bbefore\b)", re.IGNORECASE)
+
+
+def _classify_heuristic(prompt: str, default_effort: str = "") -> str:
+    """Heuristic Turn-1 classifier (0ms): fast_path → none, bg_review → low, short-command → low, else default.
+
+    Returns effort level string. Never raises; degrades to ``default_effort`` (or the
+    module-level fallback) on any error.
+
+    Note: on ``hermes-brain`` (and other _HIGH_REASONING_LOCAL_MODELS) a classified
+    ``medium`` keeps ``wire_effort="high"`` via the DRM-14 sanitizer and only selects
+    ``thinking_budget_tokens=1024`` — the heuristic tier never needs to special-case it.
+    """
+    fallback = (default_effort or "").strip().lower() or DEFAULT_TURN1_EFFORT_FALLBACK
+    try:
+        cleaned = _strip_injected_prompt_wrappers(prompt or "").strip()
+        if not cleaned:
+            return fallback
+
+        # Fast path: exact match against known trivial prompts.
+        if cleaned.lower() in FAST_NONE_PROMPTS:
+            return "none"
+
+        # Background review: always low.
+        if _is_background_review(cleaned):
+            return "low"
+
+        # Short-command tier: single-clause, <120 chars, starts with read/status/git verb → low.
+        if len(cleaned) < 120 and not _MULTI_CLAUSE_RE.search(cleaned) and _SHORT_COMMAND_RE.match(cleaned):
+            return "low"
+
+        # Fallback to configured default.
+        return fallback
+    except Exception as exc:
+        logger.debug("Heuristic classifier error: %s", exc)
+        return fallback
+
+
+# DRM-18: Embedding classifier (~5-15ms) — cosine k-NN against triage centroids.
+_CENTROIDS_CACHE: Optional[Dict[str, Any]] = None
+_CENTROIDS_MTIME_NS: int = 0
+
+
+def _load_centroids() -> Optional[Dict[str, Any]]:
+    """Load triage centroids from JSON, cached by mtime_ns. Returns None on error."""
+    global _CENTROIDS_CACHE, _CENTROIDS_MTIME_NS
+    try:
+        if not CENTROIDS_FILE.exists():
+            return None
+        mtime_ns = CENTROIDS_FILE.stat().st_mtime_ns
+        if _CENTROIDS_CACHE is not None and _CENTROIDS_MTIME_NS == mtime_ns:
+            return _CENTROIDS_CACHE
+        with open(CENTROIDS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and "centroids" in data:
+            _CENTROIDS_CACHE = data
+            _CENTROIDS_MTIME_NS = mtime_ns
+            return data
+    except Exception as exc:
+        logger.debug("Failed to load centroids: %s", exc)
+    return None
+
+
+def _cosine_similarity(a: List[float], b: List[float]) -> float:
+    """Cosine similarity between two vectors. Returns 0.0 on error."""
+    try:
+        if len(a) != len(b) or not a:
+            return 0.0
+        dot = sum(x * y for x, y in zip(a, b))
+        norm_a = sum(x * x for x in a) ** 0.5
+        norm_b = sum(y * y for y in b) ** 0.5
+        if norm_a == 0 or norm_b == 0:
+            return 0.0
+        return dot / (norm_a * norm_b)
+    except Exception:
+        return 0.0
+
+
+def _extract_embedding_vector(raw: Any) -> List[float]:
+    """Defensively extract a flat float vector from an embedding response field.
+
+    Handles both flat ``[f, f, ...]`` and nested ``[[f, f, ...]]`` shapes (some
+    servers wrap single-input embeddings in an extra list level). Returns [] on
+    anything unusable.
+    """
+    if not isinstance(raw, list) or not raw:
+        return []
+    first = raw[0]
+    if isinstance(first, list):
+        raw = first
+    vec: List[float] = []
+    for x in raw:
+        if isinstance(x, (int, float)) and not isinstance(x, bool):
+            vec.append(float(x))
+        else:
+            return []
+    return vec
+
+
+def _classify_embedding(prompt: str, default_effort: str = "") -> tuple[str, float, str]:
+    """Embedding-based Turn-1 classifier (~5-15ms): POST to :1236, cosine similarity vs centroids.
+
+    Returns ``(effort, latency_ms, source)`` where source is ``"embedding_knn"`` on
+    success or ``"heuristic"`` when the endpoint failed/timed out and we degraded.
+    HARD failure policy (design §4.4): unreachable / error / >500ms timeout degrades
+    immediately to the heuristic tier — never blocks the turn.
+    """
+    fallback = (default_effort or "").strip().lower() or DEFAULT_TURN1_EFFORT_FALLBACK
+    t0 = time.time()
+    try:
+        # Truncate prompt to 800 chars (DRM-10).
+        bounded_prompt = _truncate_for_classifier(prompt)
+
+        # POST to embedding endpoint (read-only inference; no service lifecycle actions).
+        payload = {"model": EMBEDDING_MODEL, "input": [bounded_prompt]}
+        req = urllib.request.Request(
+            EMBEDDING_ENDPOINT,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=EMBEDDING_TIMEOUT_S) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+
+        # Parse response defensively: the server may return an OpenAI-style
+        # {"data": [{"embedding": [...]}]} envelope or a bare list of vectors.
+        if isinstance(res, dict):
+            data = res.get("data")
+        elif isinstance(res, list):
+            data = res
+        else:
+            data = None
+        if not isinstance(data, list) or not data:
+            raise ValueError("Invalid embedding response")
+        prompt_emb = _extract_embedding_vector(data[0].get("embedding") if isinstance(data[0], dict) else data[0])
+        if not prompt_emb:
+            raise ValueError("Invalid embedding vector")
+
+        # Load centroids (mtime_ns-cached) and pick the closest effort centroid.
+        centroids_data = _load_centroids()
+        if not centroids_data:
+            raise ValueError("Centroids not available")
+
+        centroids = centroids_data.get("centroids", {})
+        best_effort = fallback
+        best_sim = -1.0
+        for effort, centroid in centroids.items():
+            vec = _extract_embedding_vector(centroid)
+            if not vec:
+                continue
+            sim = _cosine_similarity(prompt_emb, vec)
+            if sim > best_sim:
+                best_sim = sim
+                best_effort = str(effort).strip().lower() or fallback
+
+        dt_ms = (time.time() - t0) * 1000.0
+        return best_effort, dt_ms, "embedding_knn"
+
+    except Exception as exc:
+        # Hard failure policy: degrade to heuristic immediately, never block the turn.
+        logger.debug("Embedding classifier failed, degrading to heuristic: %s", exc)
+        dt_ms = (time.time() - t0) * 1000.0
+        return _classify_heuristic(prompt, fallback), dt_ms, "heuristic"
+
+
+def _resolve_classifier_settings(plugin_settings: Optional[Dict[str, Any]]) -> tuple[str, str]:
+    """Resolve ``(classifier_mode, default_turn1_effort)`` for DRM-18.
+
+    Priority: plugin settings (``plugins.entries.dynamic-request-modifier.settings``
+    in the profile config.yaml) → env vars → legacy defaults (``llm`` / ``medium``).
+    An unknown ``classifier_mode`` logs a warning and degrades to ``llm``; an unknown
+    ``default_turn1_effort`` degrades to ``medium``. Never raises.
+    """
+    settings = plugin_settings if isinstance(plugin_settings, dict) else {}
+    raw_mode = settings.get("classifier_mode")
+    if raw_mode is None or str(raw_mode).strip() == "":
+        raw_mode = os.environ.get("DYNAMIC_REQUEST_MODIFIER_CLASSIFIER_MODE", "")
+    mode = str(raw_mode or "").strip().lower()
+    if not mode:
+        mode = DEFAULT_CLASSIFIER_MODE
+    if mode not in VALID_CLASSIFIER_MODES:
+        logger.warning(
+            "dynamic_request_modifier: unknown classifier_mode %r, falling back to %s",
+            mode,
+            DEFAULT_CLASSIFIER_MODE,
+        )
+        mode = DEFAULT_CLASSIFIER_MODE
+
+    raw_effort = settings.get("default_turn1_effort")
+    if raw_effort is None or str(raw_effort).strip() == "":
+        raw_effort = os.environ.get("DYNAMIC_REQUEST_MODIFIER_DEFAULT_TURN1_EFFORT", "")
+    effort = str(raw_effort or "").strip().lower()
+    if effort not in EFFORT_BUDGETS:
+        if effort:
+            logger.warning(
+                "dynamic_request_modifier: unknown default_turn1_effort %r, falling back to %s",
+                raw_effort,
+                DEFAULT_TURN1_EFFORT_FALLBACK,
+            )
+        effort = DEFAULT_TURN1_EFFORT_FALLBACK
+    return mode, effort
+
+
+def _classify_turn1(prompt: str, mode: str, default_effort: str = "") -> tuple[str, float, str]:
+    """DRM-18 dispatcher: route Turn-1 classification by ``mode``.
+
+    Returns ``(effort, latency_ms, source)`` with source ∈
+    {``heuristic``, ``embedding_knn``, ``classifier_endpoint``}. Unknown modes
+    resolve to the legacy ``llm`` path (``classifier_endpoint``).
+    """
+    if mode == "heuristic":
+        return _classify_heuristic(prompt, default_effort), 0.0, "heuristic"
+    if mode == "embedding":
+        return _classify_embedding(prompt, default_effort)
+    # Legacy path (:1237 classifier endpoint / PluginContext.llm) — A-B baseline.
+    effort, dt = _classify_effort(prompt)
+    return effort, dt, "classifier_endpoint"
+
+
 def _log_triage(prompt: str, effort: str, dt_ms: float, source: str, session_id: str = "") -> None:
     try:
         audit_file = _get_audit_log_file()
@@ -975,6 +1216,9 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
         return _sanitize_local_wire_effort(request, provider, target_model)
 
     dt = 0.0
+    # DRM-18: resolve the pluggable Turn-1 classifier mode from profile settings
+    # (classifier_mode / default_turn1_effort), env fallback, then legacy "llm"/"medium".
+    classifier_mode, turn1_default_effort = _resolve_classifier_settings(_plugin_settings)
     # 4. Bypass classifier and audit log for automated background memory/skill reviews
     if _is_background_review(user_prompt):
         if provider not in _LOCAL_EXTRA_BODY_PROVIDERS:
@@ -990,18 +1234,19 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
             source = "fast_path"
             _log_triage(user_prompt, effort, 0.0, source, session_id)
         else:
-            # 6. Fast classification via configured auxiliary/classifier model
+            # 6. DRM-18: route through the configured classifier mode.
+            #    heuristic -> 0ms regex tier; embedding -> :1236 cosine similarity
+            #    (degrades to heuristic on any failure); llm -> legacy :1237 path.
             try:
-                effort, dt = _classify_effort(user_prompt)
-                source = "classifier_endpoint"
+                effort, dt, source = _classify_turn1(user_prompt, classifier_mode, turn1_default_effort)
                 _log_triage(user_prompt, effort, dt, source, session_id)
             except Exception as exc:
-                logger.warning("Dynamic request classification failed (%s), falling back to medium", exc)
-                effort = "medium"
+                logger.warning("Dynamic request classification failed (%s), falling back to default", exc)
+                effort = turn1_default_effort
                 source = "fallback"
 
     logger.info(
-        "dynamic_request_modifier: turn1 session=%s model=%s provider=%s effort=%s budget=%s enable_thinking=%s thinking_with_tools=%s source=%s latency_ms=%.1f",
+        "dynamic_request_modifier: turn1 session=%s model=%s provider=%s effort=%s budget=%s enable_thinking=%s thinking_with_tools=%s source=%s classifier_mode=%s latency_ms=%.1f",
         session_id,
         target_model or "-",
         provider or "-",
@@ -1010,6 +1255,7 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
         True if provider in _LOCAL_EXTRA_BODY_PROVIDERS else effort != "none",
         THINKING_WITH_TOOLS.strip().lower(),
         source,
+        classifier_mode,
         dt,
     )
 
@@ -1031,8 +1277,13 @@ def _handle_triage_command(raw_args: str) -> str:
 
     if cmd == "test" and len(argv) > 1:
         test_prompt = " ".join(argv[1:])
-        effort, dt = _classify_effort(test_prompt)
-        return f"Triage test result for: '{test_prompt}'\nEffort: **{effort.upper()}** (in {dt:.1f} ms)"
+        mode, default_effort = _resolve_classifier_settings(_load_profile_config()[1])
+        effort, dt, source = _classify_turn1(test_prompt, mode, default_effort)
+        return (
+            f"Triage test result for: '{test_prompt}'\n"
+            f"Effort: **{effort.upper()}** (in {dt:.1f} ms)\n"
+            f"Mode: `{mode}` | Source: `{source}`"
+        )
 
     audit_file = _get_audit_log_file()
     if not audit_file.exists():
@@ -1054,7 +1305,8 @@ def _handle_triage_command(raw_args: str) -> str:
             except Exception:
                 continue
 
-    out = [f"**Dynamic Request Modifier Summary** (Total Classified: {total})"]
+    mode, _default = _resolve_classifier_settings(_load_profile_config()[1])
+    out = [f"**Dynamic Request Modifier Summary** (Total Classified: {total}, Mode: {mode})"]
     for k, v in counts.items():
         pct = (v / total * 100) if total else 0
         out.append(f"- {k.upper():6s}: {v} ({pct:.1f}%)")

@@ -735,12 +735,12 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
         # (e) "xhigh" accepted in VALID_EFFORT_LEVELS
         self.assertIn("xhigh", self.mod.VALID_EFFORT_LEVELS)
 
-    # --- Spec-hook wrappers: verified_by targets for DRM-12/13/16/17 ---
+    # --- Spec-hook wrappers: verified_by targets for DRM-12/13/16/17/18 ---
     # The real suites live in dedicated modules (loaded via unittest discovery);
     # these wrappers exist so scripts/validate_plugins.py can resolve every
     # SPEC.md verified_by id against tests/test_plugin_specs.py.
 
-    def _run_dedicated_suite(self, module_name: str, class_name: str) -> None:
+    def _run_dedicated_suite(self, module_name: str, class_name: str | list[str]) -> None:
         import io
         import unittest as _unittest
 
@@ -748,7 +748,10 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        suite = _unittest.defaultTestLoader.loadTestsFromTestCase(getattr(mod, class_name))
+        names = [class_name] if isinstance(class_name, str) else class_name
+        suite = _unittest.TestSuite(
+            _unittest.defaultTestLoader.loadTestsFromTestCase(getattr(mod, n)) for n in names
+        )
         result = _unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
         self.assertTrue(
             result.wasSuccessful(),
@@ -766,6 +769,17 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
 
     def test_drm_17_stage1_injection(self) -> None:
         self._run_dedicated_suite("test_drm_17_stage1_injection", "Drm17Stage1InjectionTests")
+
+    def test_drm_18_classifier_modes(self) -> None:
+        self._run_dedicated_suite(
+            "test_drm_18_classifier_modes",
+            [
+                "ClassifierModeSelectionTests",
+                "HeuristicRegexTierTests",
+                "EmbeddingFallbackTests",
+                "AuditSourcesTests",
+            ],
+        )
 
 
 class ToolCleanGuardSpecTests(unittest.TestCase):
