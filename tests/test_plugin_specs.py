@@ -735,6 +735,38 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
         # (e) "xhigh" accepted in VALID_EFFORT_LEVELS
         self.assertIn("xhigh", self.mod.VALID_EFFORT_LEVELS)
 
+    # --- Spec-hook wrappers: verified_by targets for DRM-12/13/16/17 ---
+    # The real suites live in dedicated modules (loaded via unittest discovery);
+    # these wrappers exist so scripts/validate_plugins.py can resolve every
+    # SPEC.md verified_by id against tests/test_plugin_specs.py.
+
+    def _run_dedicated_suite(self, module_name: str, class_name: str) -> None:
+        import io
+        import unittest as _unittest
+
+        spec = importlib.util.spec_from_file_location(module_name, ROOT / "tests" / f"{module_name}.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        suite = _unittest.defaultTestLoader.loadTestsFromTestCase(getattr(mod, class_name))
+        result = _unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
+        self.assertTrue(
+            result.wasSuccessful(),
+            f"{module_name}.{class_name} failed: {result.failures + result.errors}",
+        )
+
+    def test_drm_12_ttl_expiration_with_manual_exempt(self) -> None:
+        self._run_dedicated_suite("test_drm_12_ttl_expiration_with_manual_exempt", "Drm12TtlExpirationTests")
+
+    def test_drm_13_cli_inspect_reset_add(self) -> None:
+        self._run_dedicated_suite("test_drm_13_cli_inspect_reset_add", "Drm13CliTests")
+
+    def test_drm_16_pinned_stage2_bypass(self) -> None:
+        self._run_dedicated_suite("test_drm_16_pinned_stage2_bypass", "Drm16PinnedStage2Tests")
+
+    def test_drm_17_stage1_injection(self) -> None:
+        self._run_dedicated_suite("test_drm_17_stage1_injection", "Drm17Stage1InjectionTests")
+
 
 class ToolCleanGuardSpecTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/scotthernandez/hermes-plugins/schemas/plugin-spec.schema.json",
+  "title": "Hermes Plugin Specification Frontmatter Schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "spec_version",
+    "plugin",
+    "version",
+    "kind",
+    "entrypoints",
+    "config",
+    "expected_behavior",
+    "undefined_behavior"
+  ],
+  "properties": {
+    "spec_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "plugin": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]*$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "standalone",
+        "backend",
+        "exclusive",
+        "platform",
+        "model-provider"
+      ]
+    },
+    "entrypoints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hooks",
+        "middleware",
+        "commands",
+        "auxiliary_tasks",
+        "tools"
+      ],
+      "properties": {
+        "hooks": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "middleware": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "commands": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "auxiliary_tasks": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "tools": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        }
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hermes_config_keys",
+        "env_vars",
+        "files",
+        "hardcoded_defaults"
+      ],
+      "properties": {
+        "hermes_config_keys": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "required", "default", "description"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "required": { "type": "boolean" },
+              "default": {
+                "type": ["string", "number", "boolean", "array", "object", "null"]
+              },
+              "description": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "env_vars": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "required", "read_at", "default", "description"],
+            "properties": {
+              "name": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" },
+              "required": { "type": "boolean" },
+              "read_at": { "type": "string", "enum": ["import", "runtime"] },
+              "default": { "type": ["string", "number", "boolean", "null"] },
+              "allowed_values": {
+                "type": "array",
+                "items": { "type": ["string", "number", "boolean"] }
+              },
+              "description": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "mode", "scope", "description"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "mode": { "type": "string", "enum": ["read", "append", "read_write"] },
+              "scope": { "type": "string", "enum": ["plugin_dir", "hermes_home"] },
+              "description": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "hardcoded_defaults": {
+          "type": "object"
+        }
+      }
+    },
+    "expected_behavior": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "level", "summary", "verified_by"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Z]+-\\d{2}$" },
+          "level": { "type": "string", "enum": ["MUST", "SHOULD", "MAY"] },
+          "summary": { "type": "string", "minLength": 1 },
+          "verified_by": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "undefined_behavior": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "area", "behavior", "impact", "status"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Z]+-U\\d{2}$" },
+          "area": { "type": "string", "minLength": 1 },
+          "behavior": { "type": "string", "minLength": 1 },
+          "impact": { "type": "string", "enum": ["low", "medium", "high"] },
+          "status": {
+            "type": "string",
+            "enum": ["by_design", "known_gap", "upstream_constraint"]
+          }
+        }
+      }
+    }
+  }
+}
