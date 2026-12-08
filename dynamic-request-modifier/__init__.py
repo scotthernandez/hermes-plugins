@@ -819,9 +819,86 @@ def _apply_pinned_effort(
     return {"request": request}
 
 
+def _apply_stage1_params(
+    request: Dict[str, Any],
+    settings: Dict[str, Any],
+    provider: str = "",
+    user_prompt: str = "",
+) -> None:
+    """Stage 1: inject sampling parameters and DRM-17 gate hints from plugin settings.
+
+    Top-level params (all providers): temperature, top_p, presence_penalty, frequency_penalty, max_tokens.
+    Extra_body params (all providers): top_k, min_p, repeat_penalty.
+    Gate hints (local providers only): x_priority, x_queue_timeout, cache_prompt.
+    DRM-17 auto-tag: background-review threads/prompts get x_priority="background"
+    (local only), applied last so it wins over a settings-provided x_priority.
+
+    Modifies request in-place. Never raises; missing settings are a no-op for params,
+    but the background auto-tag still applies.
+    """
+    is_local = (provider or "").lower() in _LOCAL_EXTRA_BODY_PROVIDERS
+    # DRM-17: background-review threads OR prompts are yieldable work (same
+    # detection the classifier flow uses, so both signals agree).
+    bg_review = _is_background_review(user_prompt)
+
+    if not settings:
+        # No settings-driven params, but the DRM-17 background auto-tag still applies.
+        if is_local and bg_review:
+            extra_body = request.get("extra_body")
+            if not isinstance(extra_body, dict):
+                extra_body = {}
+                request["extra_body"] = extra_body
+            extra_body["x_priority"] = "background"
+        return
+
+    # Top-level sampling params (all providers)
+    for key in ("temperature", "top_p", "presence_penalty", "frequency_penalty", "max_tokens"):
+        if key in settings:
+            request[key] = settings[key]
+
+    # Extra_body sampling params (all providers)
+    extra_body = request.get("extra_body")
+    if not isinstance(extra_body, dict):
+        extra_body = {}
+        request["extra_body"] = extra_body
+
+    for key in ("top_k", "min_p", "repeat_penalty"):
+        if key in settings:
+            extra_body[key] = settings[key]
+
+    # DRM-17 gate hints (local providers only — never for remote/cloud)
+    if is_local:
+        for key in ("x_priority", "x_queue_timeout", "cache_prompt"):
+            if key in settings:
+                extra_body[key] = settings[key]
+        # DRM-17 auto-tag: background-review work is yieldable — applied last
+        # so it overrides any settings-provided x_priority.
+        if bg_review:
+            extra_body["x_priority"] = "background"
+
+
 def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[str, Any]]:
     provider = str(context.get("provider") or "").strip().lower()
     target_model = str(context.get("model") or request.get("model") or "").strip()
+
+    # Extract the last user message early (DRM-17 bg auto-tag needs it; the
+    # classifier flow below reuses the same value).
+    messages = request.get("messages") or []
+    raw_user_prompt = ""
+    for msg in reversed(messages):
+        if msg.get("role") == "user":
+            content = msg.get("content")
+            if isinstance(content, str):
+                raw_user_prompt = content.strip()
+            elif isinstance(content, list):
+                parts = [
+                    part.get("text", "").strip()
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ]
+                raw_user_prompt = " ".join(p for p in parts if p)
+            break
+    user_prompt = _strip_injected_prompt_wrappers(raw_user_prompt)
 
     # DRM-16 gate order (design §4.2): 1) explicit wire overrides win — if the caller
     # already set a non-default effort level or disabled thinking, sanitize-only (DRM-14)
@@ -846,12 +923,14 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
     if target_model and _should_skip_model(target_model):
         return _sanitize_local_wire_effort(request, provider, target_model)
     pinned_effort, _plugin_settings = _load_profile_config(context)
+    # DRM-17 Stage 1: merge gate hints + sampling params into the wire request
+    # (local providers only for gate hints) before effort logic runs.
+    _apply_stage1_params(request, _plugin_settings, provider, user_prompt)
     if pinned_effort:
         return _apply_pinned_effort(request, pinned_effort, provider, target_model)
 
     session_id = str(context.get("session_id") or "")
     turn_id = str(context.get("turn_id") or "")
-    messages = request.get("messages") or []
     cache_key = (session_id, turn_id) if turn_id else None
 
     # 2. Tool-loop phase awareness: reuse Turn-1 classification without re-querying classifier.
@@ -890,23 +969,8 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
         )
         return _apply_effort(request, effort, provider, target_model)
 
-    # 3. Extract the last user message and strip Hermes-injected context/timestamp wrappers
-    raw_user_prompt = ""
-    for msg in reversed(messages):
-        if msg.get("role") == "user":
-            content = msg.get("content")
-            if isinstance(content, str):
-                raw_user_prompt = content.strip()
-            elif isinstance(content, list):
-                parts = [
-                    part.get("text", "").strip()
-                    for part in content
-                    if isinstance(part, dict) and part.get("type") == "text"
-                ]
-                raw_user_prompt = " ".join(p for p in parts if p)
-            break
-
-    user_prompt = _strip_injected_prompt_wrappers(raw_user_prompt)
+    # user_prompt was extracted at the top of this function (DRM-17 needs it
+    # before the gate order); keep the empty-prompt sanitize-only gate here.
     if not user_prompt:
         return _sanitize_local_wire_effort(request, provider, target_model)
 

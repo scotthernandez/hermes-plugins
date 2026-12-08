@@ -1,7 +1,7 @@
 ---
-spec_version: 2
+spec_version: 1
 plugin: dynamic-request-modifier
-version: 1.1.1
+version: 1.2.0
 kind: standalone
 entrypoints:
   hooks: []
@@ -32,7 +32,16 @@ config:
     - path: agent.reasoning_effort
       required: false
       default: ""
-      description: Must be unset ("", null, or "auto"). Any static value disables dynamic classification for the active profile.
+      description: Profile-pinned reasoning effort. When unset (""/null/"auto") dynamic classification runs; a pinned level takes the DRM-16 Stage 2 bypass (no classifier, no audit JSONL).
+    - path: plugins.entries.dynamic-request-modifier.settings
+      required: false
+      default: {}
+      description: >-
+        Per-profile plugin settings (DRM-15/DRM-17). Recognized keys: temperature, top_p,
+        presence_penalty, frequency_penalty, max_tokens (top-level wire params); top_k, min_p,
+        repeat_penalty (extra_body); x_priority, x_queue_timeout, cache_prompt (llama-gate
+        engine hints, emitted for local providers only). Background-review threads/prompts
+        force x_priority="background".
   env_vars:
     - name: DYNAMIC_REQUEST_MODIFIER_ENDPOINT
       required: false
@@ -194,6 +203,10 @@ expected_behavior:
     level: MUST
     summary: 'Stage 2 pinned-effort bypass (design §4.2): explicit wire overrides win first; a pinned profile effort then skips the triage classifier and audit JSONL entirely — none/off sets chat_template_kwargs.enable_thinking=false and strips reasoning_effort (Qwen4 thinking-disable path); minimal/low/medium/high run the DRM-14 sanitizer then inject thinking_budget_tokens 384/384/1024/2048 with enable_thinking=true (minimal maps to 384); unknown levels degrade to sanitize-only; unpinned requests keep the unchanged wrapper-strip/classifier/LRU flow.'
     verified_by: test_drm_16_pinned_stage2_bypass
+  - id: DRM-17
+    level: MUST
+    summary: 'Stage 1 parameter injection + llama-gate engine hints (design §4.3/§6): sampling params present in plugins.entries.dynamic-request-modifier.settings are injected — top-level temperature/top_p/presence_penalty/frequency_penalty/max_tokens for all providers, extra_body top_k/min_p/repeat_penalty for all providers; gate hints x_priority/x_queue_timeout/cache_prompt are emitted ONLY for local providers (_LOCAL_EXTRA_BODY_PROVIDERS) and never for remote/cloud providers; background-review threads/prompts force extra_body.x_priority="background" (local only, applied last so it wins over settings); absent settings keys are silently skipped; SKIP_MODELS keeps its env-overridable default.'
+    verified_by: test_drm_17_stage1_injection
 undefined_behavior:
   - id: DRM-U01
     area: Explicit /reasoning medium on local providers
@@ -260,7 +273,8 @@ undefined_behavior:
 - **Hermes profile keys:**
   - `plugins.enabled`: must contain `dynamic-request-modifier`.
   - `plugins.entries.dynamic-request-modifier.llm.allow_task_override: true`: inherits `auxiliary.triage_specifier` for the registered `dynamic_request_modifier` auxiliary task.
-  - `agent.reasoning_effort`: must be unset (`""`, `null`, or `"auto"`). Any static effort value disables dynamic routing for that profile.
+  - `agent.reasoning_effort`: when unset (`""`, `null`, or `"auto"`) dynamic classification runs; a pinned level takes the DRM-16 Stage 2 bypass (no classifier, no audit JSONL).
+  - `plugins.entries.dynamic-request-modifier.settings` (default `{}`): per-profile Stage 1 injection settings (DRM-15/DRM-17). Recognized keys: `temperature`, `top_p`, `presence_penalty`, `frequency_penalty`, `max_tokens` (top-level wire params, all providers); `top_k`, `min_p`, `repeat_penalty` (`extra_body`, all providers); `x_priority`, `x_queue_timeout`, `cache_prompt` (llama-gate engine hints — local providers only). Background-review threads/prompts force `extra_body.x_priority = "background"`.
 - **Environment variables (read at import time):**
   - `DYNAMIC_REQUEST_MODIFIER_ENDPOINT` (default `""`): direct OpenAI-compatible `/v1/chat/completions` URL bypassing `ctx.llm`.
   - `DYNAMIC_REQUEST_MODIFIER_MODEL` (default `""`): optional `model` field when using `DYNAMIC_REQUEST_MODIFIER_ENDPOINT` (also skipped if targeted directly).
@@ -288,6 +302,7 @@ undefined_behavior:
 - **DRM-13 (CLI control):** Plugin MUST provide CLI commands for manual cache inspection and control: `hermes drm inspect` (show all mappings with reasoning_level), `hermes drm reset` (clear all mappings), `hermes drm add <model> <from_level> <to_level>` (force manual override, exempt from TTL).
 - **DRM-14 (Local wire effort sanitization):** On local/custom providers, middleware MUST sanitize wire `reasoning_effort` for Qwen4-35B-A3B compatibility on every early-return gate (pinned profile, skipped model, non-default wire/extra_body effort, `enable_thinking: false`, empty user prompt) and inside `_apply_effort`: strip nested `reasoning` dicts, drop `reasoning_effort` entirely when thinking is explicitly disabled, and normalize `"auto"`/`"medium"`/`"minimal"` via the persisted cache/env remap or to `"high"` for `_HIGH_REASONING_LOCAL_MODELS` else `"low"` — never emitting `"medium"` to Qwen4.
 - **DRM-16 (Stage 2 pinned-effort bypass):** Gate order is strict — (1) an explicit non-default wire `reasoning_effort`/`extra_body.reasoning_effort` or `enable_thinking: false` wins and is sanitize-only; (2) skipped models are sanitize-only; (3) a pinned `agent.reasoning_effort` takes the Stage 2 bypass with NO triage classifier call and NO audit JSONL write: `none`/`off` sets `chat_template_kwargs.enable_thinking = false` and strips `reasoning_effort` (Qwen4 thinking-disable path), `minimal`/`low`/`medium`/`high` run the DRM-14 sanitizer then inject `thinking_budget_tokens` of exactly 384/384/1024/2048 with `enable_thinking: true` (`minimal`→384 per design §4.2; the repo spec lists no override), and unknown levels degrade to sanitize-only; (4) unpinned requests keep the unchanged wrapper-strip → 800-char bound → classifier → LRU step-down flow. `SKIP_MODELS` keeps its env-overridable default (not shrunk by this card).
+- **DRM-17 (Stage 1 injection + llama-gate hints):** Sampling params present in `plugins.entries.dynamic-request-modifier.settings` MUST be injected — top-level `temperature`/`top_p`/`presence_penalty`/`frequency_penalty`/`max_tokens` for all providers, `extra_body` `top_k`/`min_p`/`repeat_penalty` for all providers. Gate hints `x_priority`/`x_queue_timeout`/`cache_prompt` MUST be emitted ONLY for local providers (`_LOCAL_EXTRA_BODY_PROVIDERS`) and never for remote/cloud providers (llama-gate v0.2.1 consumes them upstream; the plugin only propagates). Background-review threads/prompts MUST force `extra_body.x_priority = "background"` (local only, applied last so it wins over any settings value). Absent settings keys are silently skipped; `SKIP_MODELS` keeps its env-overridable default.
 
 ## CLI Commands
 
