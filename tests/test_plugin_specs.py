@@ -91,7 +91,8 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
                 turn_id="t1",
             )
         )
-        # Pinned profile with incoming "medium" still skips classification and sanitizes wire effort cleanly
+        # Pinned profile with incoming "medium" skips classification, sanitizes wire
+        # effort, and applies the DRM-16 Stage 2 pinned budget (low -> 384).
         sanitized = self.mod._on_llm_request(
             {"reasoning_effort": "medium", "messages": [{"role": "user", "content": "check git status"}]},
             provider="custom",
@@ -100,7 +101,8 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
         )
         self.assertIsNotNone(sanitized)
         self.assertEqual(sanitized["request"]["reasoning_effort"], "low")
-        self.assertNotIn("extra_body", sanitized["request"])
+        self.assertEqual(sanitized["request"]["extra_body"]["thinking_budget_tokens"], 384)
+        self.assertTrue(sanitized["request"]["extra_body"]["chat_template_kwargs"]["enable_thinking"])
 
     def test_drm_02_honors_explicit_wire_effort_except_local_default_medium(self) -> None:
         self.mod._classify_effort = lambda _p: ("low", 5.0)
@@ -732,6 +734,55 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
 
         # (e) "xhigh" accepted in VALID_EFFORT_LEVELS
         self.assertIn("xhigh", self.mod.VALID_EFFORT_LEVELS)
+
+    # --- Spec-hook wrappers: verified_by targets for DRM-12/13/16/17/18 ---
+    # The real suites live in dedicated modules (loaded via unittest discovery);
+    # these wrappers exist so scripts/validate_plugins.py can resolve every
+    # SPEC.md verified_by id against tests/test_plugin_specs.py.
+
+    def _run_dedicated_suite(self, module_name: str, class_name: str | list[str]) -> None:
+        import io
+        import unittest as _unittest
+
+        spec = importlib.util.spec_from_file_location(module_name, ROOT / "tests" / f"{module_name}.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        names = [class_name] if isinstance(class_name, str) else class_name
+        suite = _unittest.TestSuite(
+            _unittest.defaultTestLoader.loadTestsFromTestCase(getattr(mod, n)) for n in names
+        )
+        result = _unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
+        self.assertTrue(
+            result.wasSuccessful(),
+            f"{module_name}.{class_name} failed: {result.failures + result.errors}",
+        )
+
+    def test_drm_12_ttl_expiration_with_manual_exempt(self) -> None:
+        self._run_dedicated_suite("test_drm_12_ttl_expiration_with_manual_exempt", "Drm12TtlExpirationTests")
+
+    def test_drm_13_cli_inspect_reset_add(self) -> None:
+        self._run_dedicated_suite("test_drm_13_cli_inspect_reset_add", "Drm13CliTests")
+
+    def test_drm_15_profile_channel_settings(self) -> None:
+        self._run_dedicated_suite("test_load_profile_config", "LoadProfileConfigTests")
+
+    def test_drm_16_pinned_stage2_bypass(self) -> None:
+        self._run_dedicated_suite("test_drm_16_pinned_stage2_bypass", "Drm16PinnedStage2Tests")
+
+    def test_drm_17_stage1_injection(self) -> None:
+        self._run_dedicated_suite("test_drm_17_stage1_injection", "Drm17Stage1InjectionTests")
+
+    def test_drm_18_classifier_modes(self) -> None:
+        self._run_dedicated_suite(
+            "test_drm_18_classifier_modes",
+            [
+                "ClassifierModeSelectionTests",
+                "HeuristicRegexTierTests",
+                "EmbeddingFallbackTests",
+                "AuditSourcesTests",
+            ],
+        )
 
 
 class ToolCleanGuardSpecTests(unittest.TestCase):
