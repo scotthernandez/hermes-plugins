@@ -190,6 +190,10 @@ expected_behavior:
     level: MUST
     summary: 'Sanitize local wire reasoning_effort for Qwen4-35B-A3B compatibility: strip nested reasoning dicts, drop reasoning_effort when enable_thinking=false, and normalize "auto"/"medium"/"minimal" via cache/env remap or to "high" for _HIGH_REASONING_LOCAL_MODELS else "low" (never emitting "medium"), on every early-return gate and in _apply_effort.'
     verified_by: test_drm_14_sanitizes_local_wire_effort_and_nested_reasoning
+  - id: DRM-16
+    level: MUST
+    summary: 'Stage 2 pinned-effort bypass (design §4.2): explicit wire overrides win first; a pinned profile effort then skips the triage classifier and audit JSONL entirely — none/off sets chat_template_kwargs.enable_thinking=false and strips reasoning_effort (Qwen4 thinking-disable path); minimal/low/medium/high run the DRM-14 sanitizer then inject thinking_budget_tokens 384/384/1024/2048 with enable_thinking=true (minimal maps to 384); unknown levels degrade to sanitize-only; unpinned requests keep the unchanged wrapper-strip/classifier/LRU flow.'
+    verified_by: test_drm_16_pinned_stage2_bypass
 undefined_behavior:
   - id: DRM-U01
     area: Explicit /reasoning medium on local providers
@@ -283,6 +287,7 @@ undefined_behavior:
 - **DRM-12 (TTL expiration):** Effort remapping cache entries MUST expire after `DYNAMIC_REQUEST_MODIFIER_EFFORT_CACHE_TTL` seconds (default `3600`); manual overrides added via `hermes drm add` are exempt from TTL; expired entries MUST be removed on cache load with audit logging.
 - **DRM-13 (CLI control):** Plugin MUST provide CLI commands for manual cache inspection and control: `hermes drm inspect` (show all mappings with reasoning_level), `hermes drm reset` (clear all mappings), `hermes drm add <model> <from_level> <to_level>` (force manual override, exempt from TTL).
 - **DRM-14 (Local wire effort sanitization):** On local/custom providers, middleware MUST sanitize wire `reasoning_effort` for Qwen4-35B-A3B compatibility on every early-return gate (pinned profile, skipped model, non-default wire/extra_body effort, `enable_thinking: false`, empty user prompt) and inside `_apply_effort`: strip nested `reasoning` dicts, drop `reasoning_effort` entirely when thinking is explicitly disabled, and normalize `"auto"`/`"medium"`/`"minimal"` via the persisted cache/env remap or to `"high"` for `_HIGH_REASONING_LOCAL_MODELS` else `"low"` — never emitting `"medium"` to Qwen4.
+- **DRM-16 (Stage 2 pinned-effort bypass):** Gate order is strict — (1) an explicit non-default wire `reasoning_effort`/`extra_body.reasoning_effort` or `enable_thinking: false` wins and is sanitize-only; (2) skipped models are sanitize-only; (3) a pinned `agent.reasoning_effort` takes the Stage 2 bypass with NO triage classifier call and NO audit JSONL write: `none`/`off` sets `chat_template_kwargs.enable_thinking = false` and strips `reasoning_effort` (Qwen4 thinking-disable path), `minimal`/`low`/`medium`/`high` run the DRM-14 sanitizer then inject `thinking_budget_tokens` of exactly 384/384/1024/2048 with `enable_thinking: true` (`minimal`→384 per design §4.2; the repo spec lists no override), and unknown levels degrade to sanitize-only; (4) unpinned requests keep the unchanged wrapper-strip → 800-char bound → classifier → LRU step-down flow. `SKIP_MODELS` keeps its env-overridable default (not shrunk by this card).
 
 ## CLI Commands
 

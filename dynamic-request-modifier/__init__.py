@@ -121,7 +121,11 @@ def _parse_profile_config(cfg_path: Path) -> tuple[str, Dict[str, Any]]:
             cfg = yaml.safe_load(text) or {}
             if isinstance(cfg, dict):
                 val = (cfg.get("agent") or {}).get("reasoning_effort")
-                if val not in (None, "", "auto"):
+                if val is False:
+                    # YAML 1.1 parses unquoted `off`/`no`/`false` as boolean False;
+                    # normalize to the "off" pinned level (DRM-16 Qwen4 disable path).
+                    pinned = "off"
+                elif val not in (None, "", "auto"):
                     pinned = str(val).strip().lower()
                 entry = ((cfg.get("plugins") or {}).get("entries") or {}).get("dynamic-request-modifier") or {}
                 settings = entry.get("settings")
@@ -190,6 +194,15 @@ FAST_NONE_PROMPTS = {
 
 EFFORT_BUDGETS: Dict[str, int] = {
     "none": 0,
+    "low": 384,
+    "medium": 1024,
+    "high": 2048,
+}
+
+# DRM-16: pinned-profile thinking budgets. Design §4.2 lists 384/1024/2048 for
+# minimal/low/medium/high; minimal maps to the low budget (384).
+_PINNED_THINKING_BUDGETS: Dict[str, int] = {
+    "minimal": 384,
     "low": 384,
     "medium": 1024,
     "high": 2048,
@@ -747,18 +760,76 @@ def _apply_effort(request: Dict[str, Any], effort: str, provider: str = "", mode
     return {"request": request}
 
 
+def _apply_pinned_effort(
+    request: Dict[str, Any],
+    pinned: str,
+    provider: str = "",
+    model: str = "",
+) -> Optional[Dict[str, Any]]:
+    """DRM-16 Stage 2: apply a profile-pinned effort with NO triage classifier and NO audit write.
+
+    Ordering contract (design §4.2):
+    - ``none``/``off``: set ``chat_template_kwargs.enable_thinking = False`` and strip
+      ``reasoning_effort`` (Qwen4 thinking-disable path); the DRM-14 sanitizer performs
+      the stripping once thinking is explicitly disabled.
+    - ``minimal``/``low``/``medium``/``high``: run the existing DRM-14 sanitizer first,
+      then inject the exact ``thinking_budget_tokens`` (384/384/1024/2048) and
+      ``enable_thinking: true``. ``minimal`` maps to 384 per design §4.2 — the repo
+      spec contains no override for it.
+    - Unknown levels degrade to sanitize-only (DRM-14); no budget is injected.
+    Non-local providers are never touched here (Stage 2 is local-only).
+    """
+    if (provider or "").lower() not in _LOCAL_EXTRA_BODY_PROVIDERS:
+        return None
+
+    if pinned in ("none", "off"):
+        extra_body = request.get("extra_body")
+        if not isinstance(extra_body, dict):
+            extra_body = {}
+            request["extra_body"] = extra_body
+        ctk = extra_body.get("chat_template_kwargs")
+        if not isinstance(ctk, dict):
+            ctk = {}
+            extra_body["chat_template_kwargs"] = ctk
+        already_disabled = ctk.get("enable_thinking") is False
+        ctk["enable_thinking"] = False
+        # DRM-14 sanitizer strips reasoning_effort (top-level + extra_body) and nested
+        # reasoning dicts when enable_thinking is explicitly False.
+        sanitized = _sanitize_local_wire_effort(request, provider, model)
+        return {"request": request} if (sanitized is not None or not already_disabled) else None
+
+    budget = _PINNED_THINKING_BUDGETS.get(pinned)
+    if budget is None:
+        # Unknown pinned level: degrade to sanitize-only (DRM-14), no budget injection.
+        return _sanitize_local_wire_effort(request, provider, model)
+
+    # Run the existing DRM-14 sanitizer first (normalizes the CustomProfile "medium"
+    # default and applies model remaps), then inject the pinned budget.
+    _sanitize_local_wire_effort(request, provider, model)
+    extra_body = request.get("extra_body")
+    if not isinstance(extra_body, dict):
+        extra_body = {}
+        request["extra_body"] = extra_body
+    extra_body["thinking_budget_tokens"] = budget
+    ctk = extra_body.get("chat_template_kwargs")
+    if not isinstance(ctk, dict):
+        ctk = {}
+        extra_body["chat_template_kwargs"] = ctk
+    ctk["enable_thinking"] = True
+    return {"request": request}
+
+
 def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[str, Any]]:
     provider = str(context.get("provider") or "").strip().lower()
     target_model = str(context.get("model") or request.get("model") or "").strip()
 
-    # 1. Honor explicit reasoning if pinned in profile config, targeting a skipped model,
-    #    overridden on the wire, or explicitly disabled via enable_thinking=False.
-    #    On local/custom providers, Hermes's CustomProfile fills reasoning_effort="medium" when unset;
-    #    sanitize the wire level (DRM-14) instead of returning bare None.
-    if _load_profile_config(context)[0]:
-        return _sanitize_local_wire_effort(request, provider, target_model)
-    if target_model and _should_skip_model(target_model):
-        return _sanitize_local_wire_effort(request, provider, target_model)
+    # DRM-16 gate order (design §4.2): 1) explicit wire overrides win — if the caller
+    # already set a non-default effort level or disabled thinking, sanitize-only (DRM-14)
+    # and never re-inject; 2) skipped models sanitize-only; 3) a pinned profile effort
+    # takes the Stage 2 bypass — no triage classifier, no audit JSONL; 4) unpinned
+    # requests fall through to the unchanged turn-cache/classifier flow. On local/custom
+    # providers Hermes's CustomProfile fills reasoning_effort="medium" when unset, so
+    # "medium" is an allowed default here (DRM-14 sanitizes it downstream).
     allowed_defaults = ("", "auto", "medium") if provider in _LOCAL_EXTRA_BODY_PROVIDERS else ("", "auto")
     wire_effort = str(request.get("reasoning_effort") or "").strip().lower()
     if wire_effort not in allowed_defaults:
@@ -772,6 +843,11 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
         ctk = extra_body.get("chat_template_kwargs") or {}
         if isinstance(ctk, dict) and ctk.get("enable_thinking") is False:
             return _sanitize_local_wire_effort(request, provider, target_model)
+    if target_model and _should_skip_model(target_model):
+        return _sanitize_local_wire_effort(request, provider, target_model)
+    pinned_effort, _plugin_settings = _load_profile_config(context)
+    if pinned_effort:
+        return _apply_pinned_effort(request, pinned_effort, provider, target_model)
 
     session_id = str(context.get("session_id") or "")
     turn_id = str(context.get("turn_id") or "")

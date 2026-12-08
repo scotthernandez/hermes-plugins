@@ -91,7 +91,8 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
                 turn_id="t1",
             )
         )
-        # Pinned profile with incoming "medium" still skips classification and sanitizes wire effort cleanly
+        # Pinned profile with incoming "medium" skips classification, sanitizes wire
+        # effort, and applies the DRM-16 Stage 2 pinned budget (low -> 384).
         sanitized = self.mod._on_llm_request(
             {"reasoning_effort": "medium", "messages": [{"role": "user", "content": "check git status"}]},
             provider="custom",
@@ -100,7 +101,8 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
         )
         self.assertIsNotNone(sanitized)
         self.assertEqual(sanitized["request"]["reasoning_effort"], "low")
-        self.assertNotIn("extra_body", sanitized["request"])
+        self.assertEqual(sanitized["request"]["extra_body"]["thinking_budget_tokens"], 384)
+        self.assertTrue(sanitized["request"]["extra_body"]["chat_template_kwargs"]["enable_thinking"])
 
     def test_drm_02_honors_explicit_wire_effort_except_local_default_medium(self) -> None:
         self.mod._classify_effort = lambda _p: ("low", 5.0)
