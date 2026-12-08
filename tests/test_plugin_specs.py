@@ -764,6 +764,9 @@ class DynamicRequestModifierSpecTests(unittest.TestCase):
     def test_drm_13_cli_inspect_reset_add(self) -> None:
         self._run_dedicated_suite("test_drm_13_cli_inspect_reset_add", "Drm13CliTests")
 
+    def test_drm_15_profile_channel_settings(self) -> None:
+        self._run_dedicated_suite("test_load_profile_config", "LoadProfileConfigTests")
+
     def test_drm_16_pinned_stage2_bypass(self) -> None:
         self._run_dedicated_suite("test_drm_16_pinned_stage2_bypass", "Drm16PinnedStage2Tests")
 
