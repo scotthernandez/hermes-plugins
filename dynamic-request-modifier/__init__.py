@@ -73,36 +73,60 @@ _TURN_EFFORT_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
 _TURN_EFFORT_MODEL: Dict[tuple[str, str], str] = {}
 _LAST_RESPONSE_MODEL: str = ""
 _MAX_TURN_CACHE = 256
-_PROFILE_CONFIG_CACHE: Dict[str, tuple[int, str]] = {}
+_PROFILE_CONFIG_CACHE: Dict[str, tuple[int, tuple[str, Dict[str, Any]]]] = {}
+_CRON_CHANNEL_RE = re.compile(r"(^|[-_:])cron([-_:]|$)", re.IGNORECASE)
 
 
 def _get_audit_log_file() -> Path:
     return Path(get_hermes_home()) / "logs" / "dynamic_request_modifier_audit.jsonl"
 
 
-def _profile_pinned_reasoning_effort() -> str:
-    """Return pinned agent.reasoning_effort from active profile config.yaml, or '' if unset/auto."""
-    cfg_path = Path(get_hermes_home()) / "config.yaml"
-    try:
-        mtime_ns = cfg_path.stat().st_mtime_ns
-    except OSError:
-        return ""
-    key = str(cfg_path)
-    with _STATE_LOCK:
-        cached = _PROFILE_CONFIG_CACHE.get(key)
-        if cached is not None and cached[0] == mtime_ns:
-            return cached[1]
+def _resolve_channel_name(context: Optional[Dict[str, Any]]) -> str:
+    """Resolve the active channel name for settings override lookup.
 
-    pinned = ""
+    ``platform == "cron"`` or a cron session/task id pattern (``cron``,
+    ``cron_<id>``, ``task-cron-...``) resolves to the ``cron`` channel;
+    otherwise the platform name itself is the channel key.
+    """
+    ctx = context or {}
+    platform = str(ctx.get("platform") or "").strip().lower()
+    if platform == "cron":
+        return "cron"
+    for key in ("session_id", "task_id"):
+        val = str(ctx.get(key) or "")
+        if val and _CRON_CHANNEL_RE.search(val):
+            return "cron"
+    return platform
+
+
+def _deep_merge_settings(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """Recursively merge ``override`` over a copy of ``base`` (override wins)."""
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_settings(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _parse_profile_config(cfg_path: Path) -> tuple[str, Dict[str, Any]]:
+    """Parse ``(pinned_reasoning_effort, base_settings)`` from config.yaml. No locking."""
+    pinned, base_settings = "", {}
     try:
         text = cfg_path.read_text(encoding="utf-8")
         try:
             import yaml  # type: ignore
 
             cfg = yaml.safe_load(text) or {}
-            val = (cfg.get("agent") or {}).get("reasoning_effort") if isinstance(cfg, dict) else None
-            if val not in (None, "", "auto"):
-                pinned = str(val).strip().lower()
+            if isinstance(cfg, dict):
+                val = (cfg.get("agent") or {}).get("reasoning_effort")
+                if val not in (None, "", "auto"):
+                    pinned = str(val).strip().lower()
+                entry = ((cfg.get("plugins") or {}).get("entries") or {}).get("dynamic-request-modifier") or {}
+                settings = entry.get("settings")
+                if isinstance(settings, dict):
+                    base_settings = settings
         except Exception:
             in_agent = False
             for line in text.splitlines():
@@ -122,10 +146,42 @@ def _profile_pinned_reasoning_effort() -> str:
                         break
     except Exception as exc:
         logger.debug("Failed to read profile config %s: %s", cfg_path, exc)
+    return pinned, base_settings
 
+
+def _load_profile_config(context: Optional[Dict[str, Any]] = None) -> tuple[str, Dict[str, Any]]:
+    """Return ``(pinned_reasoning_effort, plugin_settings)`` from the active profile's config.yaml.
+
+    ``plugin_settings`` is ``plugins.entries.dynamic-request-modifier.settings``
+    with ``channels.<name>`` overrides deep-merged over the base settings
+    (channel wins; the resolved channel key is stripped from the result).
+    Missing/absent settings degrade to an empty dict; never raises. Cached by
+    file mtime_ns so config changes are picked up on the next LLM call without
+    a gateway reload.
+    """
+    cfg_path = Path(get_hermes_home()) / "config.yaml"
+    try:
+        mtime_ns = cfg_path.stat().st_mtime_ns
+    except OSError:
+        return "", {}
+    key = str(cfg_path)
     with _STATE_LOCK:
-        _PROFILE_CONFIG_CACHE[key] = (mtime_ns, pinned)
-    return pinned
+        cached = _PROFILE_CONFIG_CACHE.get(key)
+    if cached is not None and cached[0] == mtime_ns:
+        pinned, base_settings = cached[1]
+    else:
+        pinned, base_settings = _parse_profile_config(cfg_path)
+        with _STATE_LOCK:
+            _PROFILE_CONFIG_CACHE[key] = (mtime_ns, (pinned, base_settings))
+    channel = _resolve_channel_name(context)
+    channels = base_settings.get("channels")
+    if channel and isinstance(channels, dict):
+        override = channels.get(channel)
+        if isinstance(override, dict):
+            merged = _deep_merge_settings(base_settings, override)
+            merged.pop("channels", None)
+            return pinned, merged
+    return pinned, {k: v for k, v in base_settings.items() if k != "channels"}
 
 FAST_NONE_PROMPTS = {
     "hi", "hello", "hey", "yes", "no", "ok", "okay", "thanks", "thank you",
@@ -699,7 +755,7 @@ def _on_llm_request(request: Dict[str, Any], **context: Any) -> Optional[Dict[st
     #    overridden on the wire, or explicitly disabled via enable_thinking=False.
     #    On local/custom providers, Hermes's CustomProfile fills reasoning_effort="medium" when unset;
     #    sanitize the wire level (DRM-14) instead of returning bare None.
-    if _profile_pinned_reasoning_effort():
+    if _load_profile_config(context)[0]:
         return _sanitize_local_wire_effort(request, provider, target_model)
     if target_model and _should_skip_model(target_model):
         return _sanitize_local_wire_effort(request, provider, target_model)
