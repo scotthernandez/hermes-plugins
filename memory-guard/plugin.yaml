@@ -1,0 +1,50 @@
+manifest_version: 2
+name: memory-guard
+version: 0.1.0
+kind: standalone
+description: "Reactive MEMORY.md guard: strips leaked tokens on memory writes, compacts over-cap files via ctx.llm under MEMORY.md.lock + CAS, and archives demoted entries to Hindsight and/or a Membrane-compatible drop_dir."
+author: "Scott Hernandez"
+homepage: "https://github.com/scotthernandez/hermes-plugins"
+requires_env: []
+optional_env:
+  - MEMORY_GUARD_ENABLED
+  - MEMORY_GUARD_HIGH_WATER_PCT
+  - MEMORY_GUARD_TARGET_PCT
+  - MEMORY_GUARD_COOLDOWN_SECONDS
+  - MEMORY_GUARD_ARCHIVE_MODE
+  - MEMORY_GUARD_ARCHIVE_DROP_DIR
+  - MEMORY_GUARD_FAIL_CLOSED
+  - MEMORY_GUARD_DRY_RUN
+provides_tools: []
+provides_hooks:
+  - pre_tool_call
+  - post_tool_call
+  - on_session_end
+config_schema:
+  enabled:
+    type: bool
+    description: "Enable background reactive MEMORY.md compaction (default true)."
+  high_water_pct:
+    type: int
+    description: "Trigger compaction when MEMORY.md reaches this % of memory_char_limit (default 85)."
+  target_pct:
+    type: int
+    description: "Target % of memory_char_limit after compaction (default 68)."
+  cooldown_seconds:
+    type: int
+    description: "Minimum seconds between automatic compaction runs per profile (default 300)."
+  archive_mode:
+    type: str
+    description: "Where to archive demoted entries before writing: hindsight | drop_dir | both | none (default hindsight)."
+  archive_drop_dir:
+    type: str
+    description: "Absolute path to drop-folder inbox (e.g. hermes-membrane inbox/) for drop_dir/both modes."
+  fail_closed:
+    type: bool
+    description: "Refuse to rewrite MEMORY.md if archiving demoted entries fails (default true)."
+  strip_corrupt_tokens:
+    type: bool
+    description: "Strip leaked LLM stop/XML tokens and repair mangled '?§' separators in pre_tool_call (default true)."
+  dry_run:
+    type: bool
+    description: "Plan compaction without archiving or modifying MEMORY.md (default false)."
