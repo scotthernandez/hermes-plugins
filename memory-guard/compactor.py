@@ -211,7 +211,10 @@ def _parse_bool(raw: Any, default: bool) -> bool:
     return default
 
 
-def load_plugin_settings(hermes_home: Path) -> Dict[str, Any]:
+def load_plugin_settings(
+    hermes_home: Path,
+    env_overrides: Optional[Dict[str, Optional[str]]] = None,
+) -> Dict[str, Any]:
     settings = dict(DEFAULT_SETTINGS)
     data = _read_config_yaml(hermes_home)
     plugins = data.get("plugins")
@@ -232,10 +235,11 @@ def load_plugin_settings(hermes_home: Path) -> Dict[str, Any]:
         "MEMORY_GUARD_FAIL_CLOSED": ("fail_closed", "bool"),
         "MEMORY_GUARD_DRY_RUN": ("dry_run", "bool"),
     }
+    source_env: Dict[str, Optional[str]] = env_overrides if env_overrides is not None else os.environ  # type: ignore[assignment]
     for env_key, (cfg_key, kind) in env_map.items():
-        if env_key not in os.environ:
+        raw_val = source_env.get(env_key)
+        if raw_val is None:
             continue
-        raw_val = os.environ[env_key]
         if kind == "bool":
             settings[cfg_key] = _parse_bool(raw_val, bool(settings[cfg_key]))
         elif kind == "int":

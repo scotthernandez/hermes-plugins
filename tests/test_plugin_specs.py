@@ -968,5 +968,158 @@ class ToolCleanGuardSpecTests(unittest.TestCase):
         self.assertEqual(repaired, {"action": "modify", "args": {"content": "a: 1\n"}})
 
 
+class TestLoopGuardSpec(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        self.mod: Any = _load_plugin("loop-guard", self.home)
+        sys.modules["hermes_constants"] = _fake_hermes_constants(lambda: str(self.home))
+        self.mod._SESSION_HISTORY.clear()
+
+    def tearDown(self) -> None:
+        sys.modules.pop("hermes_constants", None)
+        self._tmp.cleanup()
+
+    def test_lg_01_blocks_consecutive_repeats(self) -> None:
+        self.assertIsNone(self.mod._on_pre_tool_call("terminal", {"command": "ls"}, session_id="s1"))
+        self.assertIsNone(self.mod._on_pre_tool_call("terminal", {"command": "ls"}, session_id="s1"))
+        res = self.mod._on_pre_tool_call("terminal", {"command": "ls"}, session_id="s1")
+        self.assertIsNotNone(res)
+        self.assertEqual(res["action"], "block")
+
+    def test_lg_02_blocks_window_repeats_and_isolates_sessions(self) -> None:
+        self.assertIsNone(self.mod._on_pre_tool_call("terminal", {"command": "ls"}, session_id="s1"))
+        self.assertIsNone(self.mod._on_pre_tool_call("terminal", {"command": "pwd"}, session_id="s1"))
+        self.assertIsNone(self.mod._on_pre_tool_call("terminal", {"command": "ls"}, session_id="s1"))
+        self.assertIsNone(self.mod._on_pre_tool_call("terminal", {"command": "ls"}, session_id="s1"))
+        blocked = self.mod._on_pre_tool_call("terminal", {"command": "ls"}, session_id="s1")
+        self.assertIsNotNone(blocked)
+        self.assertEqual(blocked["action"], "block")
+        self.assertIsNone(self.mod._on_pre_tool_call("terminal", {"command": "ls"}, session_id="s2"))
+
+    def test_lg_03_logs_events_and_summarizes_command(self) -> None:
+        for _ in range(3):
+            self.mod._on_pre_tool_call("terminal", {"command": "id"}, session_id="s1")
+        events_path = self.home / "logs" / "loop_guard_events.jsonl"
+        self.assertTrue(events_path.is_file())
+        out = self.mod._handle_loop_guard_command()
+        self.assertIn("total blocked: 1", out)
+        self.assertIn("terminal", out)
+
+
+class TestMemoryGuardSpec(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        (self.home / "memories").mkdir(parents=True, exist_ok=True)
+        (self.home / "hindsight").mkdir(parents=True, exist_ok=True)
+        (self.home / "hindsight" / "config.json").write_text(
+            json.dumps({"api_url": "http://127.0.0.1:8888", "bank_id": "test-bank"}),
+            encoding="utf-8",
+        )
+        (self.home / "config.yaml").write_text("memory:\n  memory_char_limit: 300\n", encoding="utf-8")
+        self.mod: Any = _load_plugin("memory-guard", self.home)
+        sys.modules["hermes_constants"] = _fake_hermes_constants(lambda: str(self.home))
+        self.mod._IN_FLIGHT.clear()
+        self.mod._LAST_RUN.clear()
+
+    def tearDown(self) -> None:
+        sys.modules.pop("hermes_constants", None)
+        self._tmp.cleanup()
+
+    def test_mg_01_sanitizes_memory_writes_preserving_anchors(self) -> None:
+        res = self.mod._on_pre_tool_call(
+            "memory",
+            {
+                "action": "patch",
+                "old_text": "keep</content>anchor",
+                "new_text": "fixed</atem:END_OF_TURN>?§next",
+            },
+        )
+        self.assertEqual(res, {"action": "modify", "args": {"new_text": "fixed\n§\nnext"}})
+        self.assertIsNone(self.mod._on_pre_tool_call("memory", {"action": "add", "content": "clean"}))
+
+    def test_mg_02_compacts_with_cas_and_preserves_pinned(self) -> None:
+        import stat
+
+        pinned = "Strict rule: never modify live config without explicit approval."
+        hot = "Active host 192.168.1.105:1234 glimmer15."
+        stale = "Old history entry " + ("x" * 180)
+        mem_path = self.home / "memories" / "MEMORY.md"
+        mem_path.write_text(f"{pinned}\n§\n{hot}\n§\n{stale}", encoding="utf-8")
+
+        class _OkResp:
+            status = 202
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        r = self.mod._compactor.compact_memory_file(
+            self.home,
+            lambda i, p: {"keep": [hot], "demote": [{"index": 0, "reason": "drop"}, {"index": 2, "reason": "old"}]},
+            settings={"high_water_pct": 80, "target_pct": 50, "archive_mode": "hindsight"},
+            hindsight_opener=lambda req, timeout=20.0: _OkResp(),
+        )
+        self.assertEqual(r["status"], "compacted")
+        self.assertEqual(stat.S_IMODE(mem_path.stat().st_mode), 0o600)
+        after = mem_path.read_text(encoding="utf-8")
+        self.assertIn(pinned, after)
+        self.assertNotIn(stale, after)
+
+        # CAS abort on concurrent write
+        mem_path.write_text(f"{hot}\n§\n{stale}", encoding="utf-8")
+        def race_llm(i, p):
+            mem_path.write_text(mem_path.read_text(encoding="utf-8") + "\n§\nconcurrent edit", encoding="utf-8")
+            return {"keep": [hot], "demote": [{"index": 1, "reason": "old"}]}
+
+        aborted = self.mod._compactor.compact_memory_file(
+            self.home, race_llm, settings={"high_water_pct": 50, "archive_mode": "none"}
+        )
+        self.assertEqual(aborted["status"], "aborted")
+        self.assertEqual(aborted["reason"], "concurrent_write")
+
+    def test_mg_03_archives_fail_closed_before_write(self) -> None:
+        import io
+        import urllib.error
+
+        hot = "Active host"
+        stale = "Old entry " + ("z" * 180)
+        mem_text = f"{hot}\n§\n{stale}"
+        mem_path = self.home / "memories" / "MEMORY.md"
+        mem_path.write_text(mem_text, encoding="utf-8")
+
+        def fail_opener(req, timeout=20.0):
+            raise urllib.error.HTTPError(req.full_url, 500, "err", {}, io.BytesIO(b""))
+
+        res = self.mod._compactor.compact_memory_file(
+            self.home,
+            lambda i, p: {"keep": [hot], "demote": [{"index": 1, "reason": "old"}]},
+            settings={"high_water_pct": 50, "archive_mode": "hindsight", "fail_closed": True},
+            hindsight_opener=fail_opener,
+        )
+        self.assertEqual(res["status"], "refused")
+        self.assertEqual(mem_path.read_text(encoding="utf-8"), mem_text)
+
+    def test_mg_04_post_tool_trigger_cooldown_and_command(self) -> None:
+        mem_path = self.home / "memories" / "MEMORY.md"
+        mem_path.write_text("hello world", encoding="utf-8")
+        started = threading.Event()
+        orig_worker = self.mod._run_compact_worker
+        try:
+            def fake_worker(h, prof, settings, force):
+                started.set()
+                with self.mod._STATE_LOCK:
+                    self.mod._IN_FLIGHT.discard(str(h.resolve()))
+
+            self.mod._run_compact_worker = fake_worker
+            self.mod._on_post_tool_call("memory", {"error": "would put memory at 310/300 chars"})
+            self.assertTrue(started.wait(timeout=2.0))
+            self.assertFalse(self.mod._maybe_schedule_compact("high_water", force=False))
+            out = self.mod._handle_memory_guard_command("status")
+            self.assertIn("**memory-guard**", out)
+            self.assertIn("11/300 chars", out)
+        finally:
+            self.mod._run_compact_worker = orig_worker
+
+
 if __name__ == "__main__":
     unittest.main()

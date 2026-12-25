@@ -34,6 +34,23 @@ def _get_home() -> Path:
     return Path(get_hermes_home())
 
 
+def _read_env_overrides() -> Dict[str, Optional[str]]:
+    return {
+        "MEMORY_GUARD_ENABLED": os.environ.get("MEMORY_GUARD_ENABLED"),
+        "MEMORY_GUARD_HIGH_WATER_PCT": os.environ.get("MEMORY_GUARD_HIGH_WATER_PCT"),
+        "MEMORY_GUARD_TARGET_PCT": os.environ.get("MEMORY_GUARD_TARGET_PCT"),
+        "MEMORY_GUARD_COOLDOWN_SECONDS": os.environ.get("MEMORY_GUARD_COOLDOWN_SECONDS"),
+        "MEMORY_GUARD_ARCHIVE_MODE": os.environ.get("MEMORY_GUARD_ARCHIVE_MODE"),
+        "MEMORY_GUARD_ARCHIVE_DROP_DIR": os.environ.get("MEMORY_GUARD_ARCHIVE_DROP_DIR"),
+        "MEMORY_GUARD_FAIL_CLOSED": os.environ.get("MEMORY_GUARD_FAIL_CLOSED"),
+        "MEMORY_GUARD_DRY_RUN": os.environ.get("MEMORY_GUARD_DRY_RUN"),
+    }
+
+
+def _load_settings(home: Path) -> Dict[str, Any]:
+    return _compactor.load_plugin_settings(home, env_overrides=_read_env_overrides())
+
+
 def _events_file() -> Path:
     return _get_home() / "logs" / "memory_guard_events.jsonl"
 
@@ -84,7 +101,7 @@ def _run_compact_worker(home: Path, profile: str, settings: Dict[str, Any], forc
 
 def _maybe_schedule_compact(reason: str, *, force: bool = False) -> bool:
     home = _get_home()
-    settings = _compactor.load_plugin_settings(home)
+    settings = _load_settings(home)
     if not settings.get("enabled", True):
         return False
     key = str(home.resolve())
@@ -136,7 +153,7 @@ def _on_pre_tool_call(tool_name: str, args: Any = None, **kwargs: Any) -> Option
         if tool_name != "memory" or not isinstance(args, dict):
             return None
         home = _get_home()
-        settings = _compactor.load_plugin_settings(home)
+        settings = _load_settings(home)
         if not settings.get("strip_corrupt_tokens", True):
             return None
         updates = _compactor.sanitize_memory_tool_args(args)
@@ -166,7 +183,7 @@ def _on_post_tool_call(tool_name: str, result: Any = None, **kwargs: Any) -> Non
             _maybe_schedule_compact("cap_exceeded", force=True)
             return
         home = _get_home()
-        settings = _compactor.load_plugin_settings(home)
+        settings = _load_settings(home)
         if _needs_compaction_quick(home, settings, check_corrupt=False):
             _maybe_schedule_compact("high_water")
     except Exception as exc:
@@ -176,7 +193,7 @@ def _on_post_tool_call(tool_name: str, result: Any = None, **kwargs: Any) -> Non
 def _on_session_end(**kwargs: Any) -> None:
     try:
         home = _get_home()
-        settings = _compactor.load_plugin_settings(home)
+        settings = _load_settings(home)
         if _needs_compaction_quick(home, settings, check_corrupt=True):
             _maybe_schedule_compact("session_end")
     except Exception as exc:
@@ -186,7 +203,7 @@ def _on_session_end(**kwargs: Any) -> None:
 def _handle_memory_guard_command(raw_args: str = "") -> str:
     cmd = (raw_args or "").strip().lower()
     home = _get_home()
-    settings = _compactor.load_plugin_settings(home)
+    settings = _load_settings(home)
     if cmd in ("dry-run", "dryrun"):
         res = _compactor.compact_memory_file(
             home, _make_ctx_llm_fn(_PLUGIN_CTX), profile=_profile_name(), settings=settings, force=True, dry_run=True

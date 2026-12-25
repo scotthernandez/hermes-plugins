@@ -1,5 +1,9 @@
 name: loop-guard
 version: 1.0.0
+kind: standalone
 description: "Zero-I/O pre_tool_call guard that blocks repeated identical tool calls per session."
 author: "Scott Hernandez"
 enabled: true
+provides_tools: []
+provides_hooks:
+  - pre_tool_call
