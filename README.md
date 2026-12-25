@@ -39,14 +39,38 @@ python3 dynamic-request-modifier/cli.py add qwen4 high medium
 
 Cached remappings are automatically invalidated when the active model identity changes (e.g. after a model switch or `/model` command), so stale per-model budgets are never reused across different models.
 
+### Memory Hygiene Stack
+
+`memory-guard` composes cleanly with `dream-cycle` (`hermes-oneiros` with `archive_drop`), `membrane`, and `memory-rewind`:
+- All writers acquire Hermes's `MEMORY.md.lock` (`fcntl.flock`), verify SHA-256 compare-and-swap (CAS), and write atomically (`0600`).
+- `memory-guard` handles reactive token sanitization and LLM compaction on high-water / cap-error / session end; `dream-cycle` handles deterministic proposal-based trims/replaces.
+- Retired or demoted entries are secret-scanned and archived **fail-closed** to Hindsight and/or a `hermes-membrane` `inbox/` folder before `MEMORY.md` is modified; `memory-rewind` keeps bare-git diff/restore history across all edits.
+
 ## Installation
 
-Copy or symlink a plugin directory into `~/.hermes/plugins/` (or a profile's `plugins/` directory):
+**Use immutable pinned installs — never symlink `~/.hermes/plugins/<name>` into a live working checkout** (`~/projects/hermes-plugins`). Symlinks expose the running Hermes gateway directly to branch switches, rebases, and half-written edits.
+
+### Published Plugins (`main`)
+
+Merge changes to `main` and push to `origin`, then install or upgrade at an exact 40-character commit SHA (add `--force` when upgrading an existing install; `hermes plugins install` reloads hooks/commands live via the gateway control socket without restarting `hermes-gateway.service`):
 
 ```bash
-git clone https://github.com/scotthernandez/hermes-plugins.git
-ln -sfn /path/to/hermes-plugins/tool-clean-guard ~/.hermes/plugins/tool-clean-guard
-ln -sfn /path/to/hermes-plugins/loop-guard ~/.hermes/plugins/loop-guard
-ln -sfn /path/to/hermes-plugins/memory-guard ~/.hermes/plugins/memory-guard
-ln -sfn /path/to/hermes-plugins/dynamic-request-modifier ~/.hermes/plugins/dynamic-request-modifier
+SHA=$(git -C /path/to/hermes-plugins rev-parse HEAD)
+hermes plugins install --ref "$SHA" --enable --yes-deps \
+  https://github.com/scotthernandez/hermes-plugins.git#memory-guard
+hermes plugins install --ref "$SHA" --enable --yes-deps \
+  https://github.com/scotthernandez/hermes-plugins.git#loop-guard
+hermes plugins install --ref "$SHA" --enable --yes-deps \
+  https://github.com/scotthernandez/hermes-plugins.git#tool-clean-guard
+hermes plugins install --ref "$SHA" --enable --yes-deps \
+  https://github.com/scotthernandez/hermes-plugins.git#dynamic-request-modifier
+```
+
+### Pre-PR / Local Fork PoCs
+
+For unmerged local plugin branches, commit cleanly and install an immutable snapshot via `file://` pinned to the exact commit SHA, then reinstall from the catalog/GitHub source once merged upstream:
+
+```bash
+SHA=$(git -C /path/to/local-repo rev-parse HEAD)
+hermes plugins install --ref "$SHA" --enable --yes-deps file:///path/to/local-repo
 ```
